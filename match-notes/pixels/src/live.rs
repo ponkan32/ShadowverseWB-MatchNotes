@@ -375,7 +375,7 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
         let file = std::fs::File::create(folder.join("capture.lock"))?;
         file.try_lock().map_err(|_| "Already recording")?;
         if desktop() {
-            for f in ["stop", "ready"] {
+            for f in ["stop", "ready", "active"] {
                 let path = folder.join(f);
                 if path.exists() {
                     std::fs::remove_file(path)?;
@@ -417,8 +417,13 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
             flag.store(true, Ordering::Relaxed);
         });
     }
+    let style = std::env::var("NOTES_FRAME").unwrap_or_else(|_| "pearl".into());
+    let mut frame = border::Border::new(hwnd, &style);
     let start = Instant::now();
     while !done.load(Ordering::Relaxed) && !capture.is_finished() {
+        if let Some(b) = &mut frame {
+            b.tick();
+        }
         std::thread::sleep(Duration::from_millis(50));
         if check(hwnd, pid).is_err()
             || start.elapsed().as_secs() >= 3600
@@ -427,6 +432,7 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
             break;
         }
     }
+    drop(frame);
     let stopped = capture.stop();
     worker
         .join()
@@ -435,6 +441,7 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
     stopped.map_err(|e| e.to_string())?;
     Ok(())
 }
+mod border;
 mod history;
 mod ocr;
 use serde_json::Value;

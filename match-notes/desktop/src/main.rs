@@ -154,16 +154,103 @@ fn folder(export: bool) -> R<()> {
     }
     Ok(())
 }
+fn preferences() -> Value {
+    let config = fs::read(root().join("settings.json"))
+        .ok()
+        .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+        .unwrap_or(Value::Null);
+    let frame = match config["frame"].as_str() {
+        Some("sky") => "sky",
+        Some("none") => "none",
+        _ => "pearl",
+    };
+    json!({"background":config["background"].as_bool().unwrap_or(true),"frame":frame})
+}
+
+#[tauri::command]
+fn settings() -> Value {
+    preferences()
+}
+
+#[tauri::command]
+fn set_settings(background: bool, frame: String) -> R<()> {
+    if !matches!(frame.as_str(), "pearl" | "sky" | "none") {
+        return Err("選択できない色です".into());
+    }
+    let _guard = lock()?;
+    let tmp = root().join("settings.tmp");
+    fs::write(
+        &tmp,
+        json!({"background":background,"frame":frame}).to_string(),
+    )
+    .map_err(err)?;
+    fs::rename(tmp, root().join("settings.json")).map_err(err)
+}
+
+fn active_id() -> Option<String> {
+    if lock().is_ok() {
+        return None;
+    }
+    fs::read_to_string(root().join("active"))
+        .ok()
+        .filter(|s| valid(s))
+}
+
+#[tauri::command]
+fn live_status() -> R<Value> {
+    let Some(id) = active_id() else {
+        return Ok(Value::Null);
+    };
+    let start = fs::metadata(root().join(&id))
+        .map_err(err)?
+        .created()
+        .map_err(err)?;
+    let elapsed = start.elapsed().unwrap_or_default().as_millis() as u64;
+    Ok(json!({"id":id,"ms":elapsed,"events":load(&id)?["events"]}))
+}
+
+#[tauri::command]
+async fn stop_live(id: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if active_id().as_ref() != Some(&id) {
+            return Ok(());
+        }
+        fs::write(root().join("stop"), b"").map_err(err)?;
+        for _ in 0..200 {
+            if lock().is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err("記録を終了しています。数秒後にもう一度お試しください。".to_owned())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_path_guard() {
+        assert!(valid("20260101-123456-789"));
+        assert!(!valid("../../20260101-123456-789"));
+        assert!(!valid("20260101-123456-78/"));
+    }
+}
+
 #[tauri::command]
 async fn record(app: tauri::AppHandle) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || {
         drop(lock()?);
+        let prefs = preferences();
         let mut cmd = Command::new(build().join("notes-rust/release/swb-pixels.exe"));
         if !trial() {
             cmd.env_remove("NOTES_TRIAL");
         }
         let mut child = cmd
             .arg("--desktop")
+            .env("NOTES_FRAME", prefs["frame"].as_str().unwrap_or("pearl"))
             // DETACHED_PROCESS avoids creating a console host during capture.
             .creation_flags(0x00000008)
             .stdin(std::process::Stdio::null())
@@ -184,7 +271,9 @@ async fn record(app: tauri::AppHandle) -> R<()> {
                 ));
             }
             if fs::read_to_string(root().join("ready")).ok() == Some(child.id().to_string()) {
-                app.exit(0);
+                if prefs["background"] == true {
+                    app.exit(0);
+                }
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(50));
@@ -194,6 +283,14 @@ async fn record(app: tauri::AppHandle) -> R<()> {
     })
     .await
     .map_err(err)?
+}
+#[tauri::command]
+fn test_mode() -> String {
+    if trial() {
+        env::var("NOTES_TEST_VIEW").unwrap_or_default()
+    } else {
+        String::new()
+    }
 }
 fn stop_prompt() -> bool {
     #[link(name = "user32")]
@@ -216,7 +313,8 @@ fn main() {
         }
         return;
     }
-    if lock().is_err() {
+    let attach = preferences()["background"] == false && active_id().is_some();
+    if !attach && lock().is_err() {
         if !stop_prompt() {
             return;
         }
@@ -230,7 +328,7 @@ fn main() {
             thread::sleep(Duration::from_millis(50))
         }
     }
-    if lock().is_err() {
+    if !attach && lock().is_err() {
         return;
     }
     let Ok(viewer) = fs::File::create(root().join("viewer.lock")) else {
@@ -240,7 +338,17 @@ fn main() {
         return;
     }
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![library, save, folder, record])
+        .invoke_handler(tauri::generate_handler![
+            library,
+            save,
+            folder,
+            record,
+            settings,
+            set_settings,
+            live_status,
+            stop_live,
+            test_mode
+        ])
         .setup(|app| {
             if trial() {
                 let w = app.get_webview_window("main").unwrap();

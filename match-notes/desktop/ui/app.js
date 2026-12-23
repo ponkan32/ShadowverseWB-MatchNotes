@@ -32,7 +32,7 @@ function select(g){
  const name=node("td",e.name||"");if(e.memo)name.append(node("small",e.memo));
  const b=node("button","編集");
  tr.append(node("td",elapsed(e.ms)),node("td",e.turn||"—"),node("td",e.side,e.side==="自分"?"me":e.side==="相手"?"opp":""),node("td",e.action),name,node("td",""));tr.lastChild.append(b);$("rows").append(tr)
- });message("ログ開始後は、このアプリを再起動すると記録を停止できます。")
+ });mode()
 }
 async function save(){
  if(!current||!dirty)return;
@@ -92,22 +92,98 @@ for(const id of ["myfilter","oppfilter","order"])$(id).onchange=stats;
 $("back").onclick=()=>$("evidence").close();
 $("folder").onclick=act(()=>invoke("folder",{export:false}));
 $("export").onclick=act(async()=>{await save();await invoke("folder",{export:true});message("CSV・JSONL を出力しました")});
-$("start").onclick=()=> $("confirm").showModal();$("no").onclick=()=>$("confirm").close();
-$("yes").onclick=act(async()=>{$("confirm").close();await save();$("start").disabled=true;message("ゲームに接続中…");try{await invoke("record")}finally{$("start").disabled=false}});
+let prefs, color, active, pollHandle, busy=false;
+function help() {
+ text("modeHelp",$("background").checked?
+  "オン：記録を始めるとこの画面が閉じます。もう一度アプリを開くと停止できます。":
+  "オフ：記録中も画面を開き、自分と相手の行動をリアルタイムで表示します。")
+}
+function pick(value){
+ color=value;
+ document.querySelectorAll("[data-color]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.color===color)))
+}
+function mode(){
+ text("confirmHelp",prefs.background?
+   "記録が始まると画面が閉じます。停止するときはアプリをもう一度開いてください。":
+   "自分と相手の行動をこの画面に表示します。終了時は「記録停止」を押してください。");
+ message(prefs.background?"バックグラウンド記録 · 停止時はアプリをもう一度開いてください。":"リアルタイム表示 · 記録中もログを確認できます。")
+}
+$("settings").onclick=()=>{$("background").checked=prefs.background;help();pick(prefs.frame);$("prefs").showModal()};
+$("background").onchange=help;
+document.querySelectorAll("[data-color]").forEach(b=>b.onclick=()=>pick(b.dataset.color));
+$("prefClose").onclick=()=>$("prefs").close();
+$("prefSave").onclick=act(async()=>{
+ const next={background:$("background").checked,frame:color};
+ await invoke("set_settings",next);prefs=next;$("prefs").close();mode()
+});
+function displayLive(state){
+ active=state.id;
+ document.querySelector("main").hidden=true;
+ $("live").hidden=false;
+ for(const k of ["settings","stats","history","export"])$(k).hidden=true;
+ $("start").classList.add("stop");text("start","■　記録停止");
+ text("timer",elapsed(state.ms));
+ const lines=$("lines");
+ for(const e of state.events.slice(lines.children.length)){
+   const row=node("tr","");
+   const name=node("td",e.name||e.memo||"—");
+   if(e.name&&e.memo)name.append(node("small",e.memo));
+   row.append(node("td",elapsed(e.ms)),node("td",e.side==="不明"?"—":e.side,e.side==="相手"?"opp":e.side==="自分"?"me":""),node("td",e.action),name);
+   lines.append(row);
+   if($("follow").checked)$("feed").scrollTop=$("feed").scrollHeight
+ }
+ for(const [id,side] of [["meTotal","自分"],["oppTotal","相手"]]){
+   text(id,state.events.filter(e=>e.side===side&&e.action==="プレイ").length)
+ }
+ text("evTotal",state.events.length)
+}
+$("follow").onchange=()=>{if($("follow").checked)$("feed").scrollTop=$("feed").scrollHeight};
+async function update(){
+ if(busy)return;
+ try{
+   const state=await invoke("live_status");
+   if(busy)return;
+   if(!state||active!==state.id){location.reload();return}
+   displayLive(state)
+ }catch(e){text("liveStatus","ログを再確認しています。"+e)}
+ if(!busy)pollHandle=setTimeout(update,400)
+}
+function follow(state){
+ $("lines").replaceChildren();displayLive(state);pollHandle=setTimeout(update,400)
+}
+$("start").onclick=act(async()=>{
+ if(!active){$("confirm").showModal();return}
+ busy=true;clearTimeout(pollHandle);$("start").disabled=true;text("start","保存中…");
+ try{await invoke("stop_live",{id:active});location.reload()}
+ catch(e){busy=false;$("start").disabled=false;text("start","■　記録停止");text("liveStatus",String(e));await update()}
+});
+$("no").onclick=()=>$("confirm").close();
+$("yes").onclick=act(async()=>{
+ $("confirm").close();await save();$("start").disabled=true;$("settings").disabled=true;message("ゲームに接続中…");
+ try{
+   await invoke("record");
+   if(!prefs.background){
+     const state=await invoke("live_status");
+     if(!state)throw Error("ゲーム画面を確認できません。最小化を解除してください。");
+     follow(state)
+   }
+ }finally{$("start").disabled=false;$("settings").disabled=false}
+});
 act(async()=>{
+ prefs=await invoke("settings");
+ const state=await invoke("live_status");
+ if(state){follow(state);return}
  const data=await invoke("library");notes=data.notes;cards=data.cards;
  $("catalog").replaceChildren(...cards.map(([id,n])=>new Option(n,n+" · "+id)));
- select(notes[0]);
- if(data.test){
-   if(current?.id==="20000101-000000-000"){
-     $("mine").value="検証デッキ";dirty=true;
-     await save();edit(-1);$("card").value="10021310";$("turn").value=3;$("apply").click();
-     await new Promise(r=>setTimeout(r,500));
-     if($("edit").open)throw Error("編集テスト失敗");
-     await invoke("folder",{export:true});$("stats").click();await new Promise(r=>setTimeout(r,350));
-     if(!document.querySelector("#freq tr"))throw Error("集計テスト失敗");select(current);
-     await new Promise(r=>setTimeout(r,5500));
+ select(notes[0]);mode();
+ if(data.test && !notes.length){
+   const target=await invoke("test_mode");
+   if(target==="settings"){$("settings").click();return}
+   if(target==="live" || target==="cycle"){
+    $("settings").click();$("background").click();await $("prefSave").onclick();
    }
-   $("start").click();setTimeout(()=>$("yes").click(),1500)
+   $("start").click();
+   await new Promise(r=>setTimeout(r,1200));await $("yes").onclick();
+   if(target==="cycle" && active)setTimeout(()=>$("start").click(),2400)
  }
 })();

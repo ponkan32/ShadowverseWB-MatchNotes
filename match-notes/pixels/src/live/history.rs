@@ -33,6 +33,9 @@ impl History {
             events: vec![],
         };
         h.append(&[event(0, "不明", "ログ", 0, "", "解析開始")])?;
+        if desktop() {
+            fs::write(root.join("active"), &h.id)?;
+        }
         Ok(h)
     }
     pub fn append(&mut self, events: &[Value]) -> Res<()> {
