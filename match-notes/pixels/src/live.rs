@@ -47,6 +47,42 @@ fn descriptor(buf: &[u8], stride: usize) -> Vec<u8> {
         .collect()
 }
 
+pub fn pack_index() -> Result<()> {
+    let dir = std::env::current_exe()?.parent().unwrap().join("../..");
+    let source = rusqlite::Connection::open_with_flags(
+        dir.join("notes-cards.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut db = rusqlite::Connection::open(dir.join("notes-index.sqlite3"))?;
+    let tx = db.transaction()?;
+    tx.execute_batch("DROP TABLE IF EXISTS cards;CREATE TABLE cards(id INTEGER PRIMARY KEY,name TEXT NOT NULL,features BLOB NOT NULL CHECK(length(features)=1728));")?;
+    let mut stmt = source.prepare("select name,png from cards where id=?1")?;
+    for line in include_str!("../../card_ids.txt").lines() {
+        let id: u32 = line.trim().parse()?;
+        let (name, png): (String, Vec<u8>) =
+            stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let image = image::load_from_memory(&png)?
+            .resize_exact(133, 168, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        tx.execute(
+            "insert into cards values(?1,?2,?3)",
+            rusqlite::params![id, name, descriptor(&image, 532)],
+        )?;
+    }
+    tx.commit()?;
+    db.execute_batch("vacuum")?;
+    Ok(())
+}
+
+pub fn verify() -> Result<()> {
+    let idx = Index::load().map_err(|e| e.to_string())?;
+    if idx.cards.len() != include_str!("../../card_ids.txt").lines().count() {
+        return Err("カードデータが不足しています。再インストールしてください。".into());
+    }
+    ocr::Reader::new(idx.cards).map_err(|_| "日本語の文字認識が使えません。Windowsの設定で日本語の言語機能「光学式文字認識」を追加してください。")?;
+    println!("OK");
+    Ok(())
+}
 impl Index {
     fn load() -> Res<Self> {
         #[cfg(not(test))]
@@ -66,26 +102,22 @@ impl Index {
             .call(&mut store, ())? as usize;
         let closest = instance.get_typed_func::<i32, i32>(&mut store, "closest")?;
         let db = rusqlite::Connection::open_with_flags(
-            dir.join("../../notes-cards.sqlite3"),
+            dir.join("../../notes-index.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let mut stmt = db.prepare("select id,name,png from cards order by id")?;
+        let mut stmt = db.prepare("select id,name,features from cards order by id")?;
         let mut rows = stmt.query([])?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next()? {
-            let png: Vec<u8> = row.get(2)?;
-            let img = image::load_from_memory(&png)?
-                .resize_exact(133, 168, image::imageops::FilterType::Triangle)
-                .to_rgba8();
+            let features: Vec<u8> = row.get(2)?;
+            if features.len() != 1728 {
+                return Err("invalid descriptor".into());
+            }
             cards.push((row.get(0)?, row.get(1)?));
             if cards.len() > 4096 {
                 return Err("too many cards".into());
             }
-            mem.write(
-                &mut store,
-                base + cards.len() * 1728,
-                &descriptor(&img, 133 * 4),
-            )?;
+            mem.write(&mut store, base + cards.len() * 1728, &features)?;
         }
         if cards.is_empty() {
             return Err("empty catalog".into());

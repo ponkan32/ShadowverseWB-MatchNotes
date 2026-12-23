@@ -26,6 +26,7 @@ foreach ($item in @('pixels','desktop')) {
     $target = if ($item -eq 'pixels') {'notes-rust'} else {'notes-desktop'}
     Invoke-CheckedStep cargo @('build','--release','--locked','-j','6','--manifest-path',"match-notes/$item/Cargo.toml",'--target-dir',"build/$target")
 }
+Invoke-CheckedStep './build/notes-rust/release/swb-pixels.exe' @('--pack-index')
 Invoke-CheckedStep $python @('-m','unittest','discover','-s','match-notes')
 Invoke-CheckedStep cargo @('test','--release','--locked','--manifest-path','match-notes/pixels/Cargo.toml','--target-dir','build/notes-rust')
 Write-Host 'Ready: build/notes-desktop/release/match-notes.exe'

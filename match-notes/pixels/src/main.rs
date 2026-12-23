@@ -88,6 +88,11 @@ fn changes(a: &[u8], b: &[u8]) -> u32 {
 }
 
 fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--pack-index") => return live::pack_index(),
+        Some("--check-install") => return live::verify(),
+        _ => {}
+    }
     if std::env::args_os().len() == 1 || std::env::args().nth(1).as_deref() == Some("--desktop") {
         let games: Vec<_> = Window::all()?
             .into_iter()

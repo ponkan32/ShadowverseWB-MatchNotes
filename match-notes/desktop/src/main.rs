@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod export;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
@@ -7,7 +8,7 @@ use std::{
 };
 use tauri::Manager;
 type R<T> = Result<T, String>;
-const HIDDEN: u32 = 0x08000000;
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -75,7 +76,7 @@ fn library() -> R<Value> {
     }
     notes.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
     let db = Connection::open_with_flags(
-        build().join("notes-cards.sqlite3"),
+        build().join("notes-index.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(err)?;
@@ -141,17 +142,8 @@ fn save(id: String, previous: Value, note: Value) -> R<()> {
 fn folder(export: bool) -> R<()> {
     let mut path = root();
     if export {
-        let base = build().parent().unwrap().to_owned();
-        let out = Command::new(base.join(".venv/Scripts/python.exe"))
-            .arg(base.join("match-notes/analysis.py"))
-            .arg(&path)
-            .env("PYTHONUTF8", "1")
-            .creation_flags(HIDDEN)
-            .output()
-            .map_err(err)?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-        }
+        let _guard = lock()?;
+        export::export(&path)?;
         path.push("reports");
     }
     if !trial() {
@@ -183,8 +175,12 @@ async fn record(app: tauri::AppHandle) -> R<()> {
             if child.try_wait().map_err(err)?.is_some() {
                 let out = child.wait_with_output().map_err(err)?;
                 return Err(format!(
-                    "開始できません。ゲームを開いてください。 {}",
-                    String::from_utf8_lossy(&out.stderr)
+                    "記録を開始できません。ゲームを1つだけ開き、最小化を解除してください。{}",
+                    if String::from_utf8_lossy(&out.stderr).contains("Ocr") {
+                        "Windowsの日本語の文字認識を追加してください。"
+                    } else {
+                        ""
+                    }
                 ));
             }
             if fs::read_to_string(root().join("ready")).ok() == Some(child.id().to_string()) {
@@ -212,6 +208,14 @@ fn stop_prompt() -> bool {
     unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x124) == 6 }
 }
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--verify-export")
+        && let Some(folder) = env::var_os("NOTES_TRIAL")
+    {
+        if export::export(&PathBuf::from(folder)).is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     if lock().is_err() {
         if !stop_prompt() {
             return;
