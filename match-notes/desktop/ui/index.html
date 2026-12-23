@@ -1,0 +1,21 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShadowverseWB対戦ノート</title>
+<link rel="stylesheet" href="style.css">
+<header><b><i>≡</i>ShadowverseWB対戦ノート</b><button class="nav on" id="history">対戦履歴</button><button class="nav" id="stats">デッキ分析</button><span></span><button id="export">CSV・JSONL 出力</button><button id="start" class="primary">●　ログ開始</button></header>
+<main><aside><div><b>対戦履歴</b><small id="size"></small></div><input id="find" placeholder="デッキ名・日付で検索"><section id="list"></section><button id="folder">保存先を開く ↗</button></aside>
+<article><div class="bar"><h1 id="title">対戦履歴</h1><button id="save" class="primary">対戦を保存</button></div>
+<section id="detail"><div class="meta"><label>自分のデッキ<input id="mine"></label><label>相手のデッキ<input id="opponent"></label><label>先後<select id="first"></select></label><label>結果<select id="result"></select></label></div>
+<div class="bar"><h2>行動ログ <small id="amount"></small></h2><button id="add">＋ 行動を追加</button></div>
+<div class="scroll"><table><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード / メモ</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section hidden id="research"><div class="meta"><label>自分のデッキ<select id="myfilter"></select></label><label>相手のデッキ<select id="oppfilter"></select></label><label>先後<select id="order"></select></label></div>
+<div id="summary"></div><h2>相手の公開カード</h2><p>生成カードを除く観測率です。行を選ぶと該当する履歴を確認できます。</p>
+<div class="scroll"><table><thead><tr><th>カード</th><th>観測率</th><th>観測試合</th><th>デッキ確認</th><th>初使用</th></tr></thead><tbody id="freq"></tbody></table></div></section>
+<section id="empty" hidden><h2>まだ記録がありません</h2>ゲームを開いて「ログ開始」を押してください。</section>
+<footer id="status" role="status">読み込み中…</footer></article></main>
+<dialog id="edit"><h2>行動を編集</h2><div class="form">
+<label>経過ミリ秒<input type="number" min="0" id="ms"></label><label>ターン（0 は不明）<input type="number" min="0" id="turn"></label>
+<label>使用者<select id="side"></select></label><label>行動<select id="action"></select></label>
+<label>カード名・ID<input id="card" list="catalog"><datalist id="catalog"></datalist></label><label>入手元<select id="origin"></select></label>
+<label class="wide">メモ<input id="memo"></label></div><div class="bar"><button class="danger" id="remove">削除</button><span></span><button id="cancel">キャンセル</button><button id="apply" class="primary">反映して保存</button></div></dialog>
+<dialog id="evidence"><h2 id="ename"></h2><section id="sources"></section><button id="back">閉じる</button></dialog>
+<dialog id="confirm"><h2>対戦ログを開始しますか？</h2><p>ゲームの表示内容を解析し、文字情報だけを保存します。<br>記録中はこの画面が閉じます。</p><p><b>停止するには、ShadowverseWB対戦ノートをもう一度起動してください。</b></p><div class="bar"><button id="no">戻る</button><button class="primary" id="yes">記録を開始</button></div></dialog>
+<script src="app.js"></script></html>

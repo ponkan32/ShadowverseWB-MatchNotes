@@ -1,0 +1,28 @@
+{
+  "productName": "ShadowverseWB対戦ノート",
+  "identifier": "jp.swb.matchnotes",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "ShadowverseWB対戦ノート",
+        "width": 1170,
+        "height": 780,
+        "minWidth": 870,
+        "minHeight": 620
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+[package]
+name="swb-pixels"
+version="0.1.0"
+edition="2024"
+
+[dependencies]
+xcap={version="=0.11.0", features=["wgc"]}
+windows-capture="=2.0.1"
+windows={version="0.62",features=["Media_Ocr","Graphics_Imaging","Globalization","Security_Cryptography","Storage_Streams","Foundation_Collections"]}
+image={version="0.25",default-features=false,features=["png"]}
+rusqlite={version="0.37",features=["bundled"]}
+serde_json="1"
+unicode-normalization="0.1"
+wasmtime={version="36",default-features=false,features=["runtime","cranelift","std"]}
