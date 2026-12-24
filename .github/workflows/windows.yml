@@ -1,0 +1,30 @@
+name: Windows verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Python storage and catalog
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.txt
+          python -m unittest discover -s match-notes
+      - name: Desktop tests
+        run: cargo test --locked --release --manifest-path match-notes/desktop/Cargo.toml --target-dir build/notes-desktop
+      - name: Build desktop
+        run: cargo build --locked --release --manifest-path match-notes/desktop/Cargo.toml --target-dir build/notes-desktop
+      - name: Compare five exports
+        run: python installer/check_export.py build/notes-desktop/release/match-notes.exe
+      - name: Capture tests without private images or downloaded card DB
+        run: cargo test --locked --release --manifest-path match-notes/pixels/Cargo.toml --target-dir build/notes-rust -- --skip native_catalog --skip catalog_repeatability --skip same_frames_both_outputs --skip explicit_draw_only --skip play_prefix --skip ambiguous_card_does_not_pick_an_arbitrary_id
+      - name: Full catalog build and verification
+        if: github.event_name == 'workflow_dispatch'
+        run: ./setup.ps1

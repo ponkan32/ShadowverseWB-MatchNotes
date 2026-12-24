@@ -21,10 +21,62 @@ fn folded(s: &str) -> String {
         .replace('ペ', "ベ")
         .replace('ポ', "ボ")
 }
+const UNKNOWN: &str = "不明なカード";
+type RowHit = (u32, String, &'static str, u32);
+
+#[derive(Default)]
+struct RowCache {
+    pixels: Vec<u8>,
+    pending: Option<RowHit>,
+}
+
+impl RowCache {
+    // A matching second frame must be read even if the list is perfectly still.
+    fn prepare(&mut self, pixels: Vec<u8>) -> bool {
+        if self.pending.is_some() {
+            self.pixels = pixels;
+            true
+        } else {
+            dirty(&mut self.pixels, pixels)
+        }
+    }
+
+    fn confirm(&mut self, hit: Option<RowHit>) -> Option<RowHit> {
+        let previous = self.pending.take();
+        if previous == hit {
+            hit
+        } else {
+            self.pending = hit;
+            None
+        }
+    }
+}
+
+// Only retain a placeholder for a legible card label. The raw label is used
+// for in-memory deduplication only, never as a guessed catalog identity.
+fn unresolved(label: &str) -> Option<(u32, String, &'static str)> {
+    let (key, action) = match label.split_once(':') {
+        Some(("結晶" | "結品" | "結日" | "日日" | "糸吉品", name)) => (name, "結晶"),
+        Some(_) => return None,
+        None => (label, "プレイ"),
+    };
+    if !(2..=40).contains(&key.chars().count())
+        || key
+            .chars()
+            .filter(|c| matches!(c, 'ぁ'..='ヿ' | '一'..='鿿'))
+            .count()
+            < 2
+    {
+        return None;
+    }
+    Some((0, key.to_owned(), action))
+}
+
 pub struct Reader {
     engine: OcrEngine,
     names: HashMap<String, Option<(u32, String)>>,
-    rows: HashMap<(bool, usize), Vec<u8>>,
+    rows: HashMap<(bool, usize), RowCache>,
+    unknown: HashMap<(bool, &'static str), HashMap<String, u32>>,
     aux: [Vec<u8>; 2],
 }
 fn read(engine: &OcrEngine, p: &[u8], w: usize) -> Res<Vec<String>> {
@@ -50,21 +102,26 @@ pub struct Image {
 }
 impl Image {
     fn area(&self, x: usize, y: usize, w: usize, h: usize, scale: usize) -> Vec<u8> {
+        if self.w == 0 || self.h == 0 {
+            return vec![0; w * h * scale * scale * 4];
+        }
         let mut dest = Vec::with_capacity(w * h * scale * scale * 4);
         for j in y * scale..(y + h) * scale {
-            let fy = (((j as f32 + 0.5) * self.h as f32 / (530 * scale) as f32) - 0.5).max(0.);
+            let fy = super::axis(j, scale, self.h, super::REF_H).clamp(0., (self.h - 1) as f32);
             let sy = fy as usize;
             let dy = fy - sy as f32;
+            let below = if sy + 1 < self.h { self.w * 4 } else { 0 };
             for i in x * scale..(x + w) * scale {
-                let fx = (((i as f32 + 0.5) * self.w as f32 / (960 * scale) as f32) - 0.5).max(0.);
+                let fx = super::axis(i, scale, self.w, super::REF_W).clamp(0., (self.w - 1) as f32);
                 let sx = fx as usize;
                 let dx = fx - sx as f32;
+                let right = if sx + 1 < self.w { 4 } else { 0 };
                 let o = (sy * self.w + sx) * 4;
                 for c in [2, 1, 0] {
                     let row = |k: usize| {
-                        self.data[k + c] as f32 * (1. - dx) + self.data[k + c + 4] as f32 * dx
+                        self.data[k + c] as f32 * (1. - dx) + self.data[k + c + right] as f32 * dx
                     };
-                    dest.push((row(o) * (1. - dy) + row(o + self.w * 4) * dy + 0.5) as u8);
+                    dest.push((row(o) * (1. - dy) + row(o + below) * dy + 0.5) as u8);
                 }
                 dest.push(255);
             }
@@ -108,9 +165,10 @@ impl Reader {
                 .or_insert(Some(card));
         }
         Ok(Self {
-            engine: OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(
-                "ja",
-            ))?)?,
+            engine: Language::CreateLanguage(&HSTRING::from("ja"))
+                .and_then(|language| OcrEngine::TryCreateFromLanguage(&language))
+                .map_err(|err| format!("NOTES_OCR_JA: {err}"))?,
+            unknown: HashMap::new(),
             names,
             rows: HashMap::new(),
             aux: Default::default(),
@@ -264,7 +322,8 @@ impl Reader {
         }
         Ok(self
             .parse_play(&format!("結晶:{name}"))
-            .map(|(id, name, _)| (id, name)))
+            .map(|(id, name, _)| (id, name))
+            .or_else(|| unresolved(name).map(|_| (0, UNKNOWN.to_owned()))))
     }
     pub fn mulligan_order(&self, img: &Image) -> Res<Option<&'static str>> {
         for scale in [3, 2] {
@@ -303,6 +362,7 @@ impl Reader {
             return Ok(Some(card));
         }
         // Exclude the artwork and quantity when the line was split by OCR.
+        let mut unknown = words.first().and_then(|word| unresolved(word));
         for scale in [3, 2] {
             let text = read(
                 &self.engine,
@@ -313,9 +373,29 @@ impl Reader {
             if let Some(card) = self.parse_play(&text) {
                 return Ok(Some(card));
             }
+            // Keep explicit crystal evidence even if another crop lost the colon.
+            if let Some(candidate) = unresolved(&text)
+                && (unknown.is_none() || candidate.2 == "結晶")
+            {
+                unknown = Some(candidate);
+            }
         }
-        Ok(None)
+        Ok(unknown)
     }
+
+    pub fn clear_list(&mut self) {
+        self.rows.clear();
+    }
+
+    // live.rs counts ID 0 cumulatively like any other card. Distinct unknown
+    // labels must each contribute once, including after scrolling or reopening.
+    fn unknown_total(&mut self, mine: bool, action: &'static str, label: String, n: u32) -> u32 {
+        let counts = self.unknown.entry((mine, action)).or_default();
+        let count = counts.entry(label).or_default();
+        *count = (*count).max(n);
+        counts.values().sum()
+    }
+
     pub fn rows(
         &mut self,
         img: &Image,
@@ -356,8 +436,6 @@ impl Reader {
                 (total > 226).then_some(i + 155)
             })
             .collect();
-        self.rows
-            .retain(|(m, y), _| *m == mine && lines.contains(y));
         // A clipped top border can still leave the full card label visible.
         let mut starts = lines.clone();
         if let Some(&bottom) = lines.first()
@@ -368,21 +446,20 @@ impl Reader {
         {
             starts.insert(0, bottom - 36);
         }
-        for &y in &starts {
-            if y >= 432
-                || lines.contains(&(y - 1))
-                || !lines.iter().any(|v| (y + 34..=y + 39).contains(v))
-            {
-                continue;
-            }
+        starts.retain(|&y| {
+            y < 432
+                && !lines.contains(&(y - 1))
+                && lines.iter().any(|v| (y + 34..=y + 39).contains(v))
+        });
+        self.rows
+            .retain(|(m, y), _| *m == mine && starts.contains(y));
+        for y in starts {
             let row = self.rows.entry((mine, y)).or_default();
-            if !dirty(row, img.area(89, y + 2, 372, 34, 3)) {
+            if !row.prepare(img.area(89, y + 2, 372, 34, 3)) {
                 continue;
             }
-            let words = read(&self.engine, row, 1116)?;
-            let Some((id, name, action)) = self.play_name(img, y, &words)? else {
-                continue;
-            };
+            let words = read(&self.engine, &row.pixels, 1116)?;
+            let card = self.play_name(img, y, &words)?;
             let mut nums: Vec<_> = words.iter().filter_map(|s| number(s, false)).collect();
             if nums.is_empty() {
                 let gray = img.area(428, y + 2, 33, 34, 3);
@@ -412,8 +489,19 @@ impl Reader {
                     nums.push(1)
                 }
             }
-            if nums.len() == 1 {
-                results.push((side, id, name, nums[0], action));
+            let hit = match (card, nums.as_slice()) {
+                (Some((id, name, action)), [n]) => Some((id, name, action, *n)),
+                _ => None,
+            };
+            if let Some((id, name, action, n)) =
+                self.rows.entry((mine, y)).or_default().confirm(hit)
+            {
+                if id == 0 {
+                    let total = self.unknown_total(mine, action, name, n);
+                    results.push((side, 0, UNKNOWN.to_owned(), total, action));
+                } else {
+                    results.push((side, id, name, n, action));
+                }
             }
         }
         Ok(results)
@@ -424,7 +512,11 @@ impl Reader {
             .into_iter()
             .enumerate()
         {
-            if !dirty(&mut self.aux[k], img.area(x, y, w, h, 2)) {
+            let region = img.area(x, y, w, h, 2);
+            if k == 0 {
+                // Static result banners need a second independent OCR pass.
+                self.aux[k] = region;
+            } else if !dirty(&mut self.aux[k], region) {
                 continue;
             }
             for s in read(&self.engine, &self.aux[k], w * 2)? {
@@ -487,8 +579,10 @@ impl Reader {
         // Lower-left and lower-right class labels in the 960 x 530 capture space.
         let mut pair = [""; 2];
         for (i, x) in [86, 742].into_iter().enumerate() {
-            for scale in [2, 3] {
-                let threshold = 210;
+            for (scale, threshold) in [(2, 210), (3, 210), (3, 180), (4, 155)] {
+                if threshold < 210 && img.w > 1280 {
+                    break;
+                }
                 let mut region = img.area(x, 348, 132, 39, scale);
                 for pixel in region.chunks_exact_mut(4) {
                     let v = if pixel[..3].iter().all(|v| *v > threshold) {
@@ -516,6 +610,17 @@ impl Reader {
         }
         Ok(Some(pair))
     }
+}
+
+#[cfg(test)]
+fn saved_note(base: &std::path::Path) -> Value {
+    let paths: Vec<_> = std::fs::read_dir(base)
+        .unwrap()
+        .map(|item| item.unwrap().path().join("notes.json"))
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap()
 }
 
 #[test]
@@ -581,25 +686,11 @@ fn vs_screen() {
         .unwrap();
         drop(tx);
         process_to(rx, vec![], Some(base.clone()), &mut Vec::new()).unwrap();
-        let db = rusqlite::Connection::open(base.join("history.sqlite3")).unwrap();
-        let (id, mine, opponent): (String, String, String) = db
-            .query_row("select session,mine,opponent from sessions", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(format!("{mine},{opponent}"), expected);
-        let note: Value =
-            serde_json::from_slice(&std::fs::read(base.join(id).join("notes.json")).unwrap())
-                .unwrap();
+        let note = saved_note(&base);
+        let (mine, opponent) = expected.split_once(',').unwrap();
         assert_eq!(note["first"], expected_order);
-        assert_eq!(
-            db.query_row("select first from sessions", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            expected_order
-        );
         assert_eq!(note["mine"], mine);
         assert_eq!(note["opponent"], opponent);
-        drop(db);
         std::fs::remove_dir_all(base).unwrap();
     }
 }
@@ -664,8 +755,12 @@ fn play_image() {
     .unwrap();
     for (i, key) in [
         "NOTES_PLAY_IMAGE",
+        "NOTES_PLAY_IMAGE",
+        "NOTES_PLAY_MORE",
         "NOTES_PLAY_MORE",
         "NOTES_PLAY_IMAGE",
+        "NOTES_PLAY_IMAGE",
+        "NOTES_PLAY_MORE",
         "NOTES_PLAY_MORE",
     ]
     .iter()
@@ -693,12 +788,7 @@ fn play_image() {
     }
     drop(tx);
     process_to(rx, cards, Some(base.clone()), &mut Vec::new()).unwrap();
-    let db = rusqlite::Connection::open(base.join("history.sqlite3")).unwrap();
-    let id: String = db
-        .query_row("select session from sessions", [], |r| r.get(0))
-        .unwrap();
-    let note: Value =
-        serde_json::from_slice(&std::fs::read(base.join(id).join("notes.json")).unwrap()).unwrap();
+    let note = saved_note(&base);
     let mut actual = note["events"]
         .as_array()
         .unwrap()
@@ -710,15 +800,14 @@ fn play_image() {
     expected.sort();
     assert_eq!(actual, expected);
     assert_eq!(
-        db.query_row(
-            "select count(*) from events where action='結晶'",
-            [],
-            |r| r.get::<_, usize>(0)
-        )
-        .unwrap(),
+        note["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["action"] == "結晶")
+            .count(),
         crystals
     );
-    drop(db);
     std::fs::remove_dir_all(base).unwrap();
 }
 
@@ -774,12 +863,7 @@ fn sequence_image() {
     }
     drop(state);
     process_to(rx, cards, Some(base.clone()), &mut Vec::new()).unwrap();
-    let db = rusqlite::Connection::open(base.join("history.sqlite3")).unwrap();
-    let id: String = db
-        .query_row("select session from sessions", [], |r| r.get(0))
-        .unwrap();
-    let note: Value =
-        serde_json::from_slice(&std::fs::read(base.join(id).join("notes.json")).unwrap()).unwrap();
+    let note = saved_note(&base);
     eprintln!("{note}");
     let plays = note["events"]
         .as_array()
@@ -801,7 +885,6 @@ fn sequence_image() {
             .unwrap()
     );
     assert_eq!(note["first"], "後攻");
-    drop(db);
     std::fs::remove_dir_all(base).unwrap();
 }
 
@@ -857,5 +940,184 @@ fn large_image() {
         assert_eq!(evolved[0]["side"], side);
         assert_eq!(evolved[0]["card"], id.parse::<u32>().unwrap());
         assert_eq!(evolved[0]["turn"], 1);
+    }
+}
+
+#[test]
+fn list_needs_two_matches_before_idle() {
+    let mut row = RowCache::default();
+    let pixels = vec![50; 16];
+    let hit = |n| Some((13, "テスト".to_owned(), "プレイ", n));
+    assert!(row.prepare(pixels.clone()));
+    assert_eq!(row.confirm(hit(20)), None);
+    assert!(row.prepare(pixels.clone()));
+    assert_eq!(row.confirm(hit(2)), None);
+    assert!(row.prepare(pixels.clone()));
+    assert_eq!(row.confirm(hit(2)), hit(2));
+    assert!(!row.prepare(pixels));
+    assert!(row.prepare(vec![100; 16]));
+    assert_eq!(row.confirm(hit(3)), None);
+    assert_eq!(row.confirm(None), None);
+    assert_eq!(row.confirm(hit(3)), None);
+    assert_eq!(
+        row.confirm(Some((13, "テスト".to_owned(), "結晶", 3))),
+        None
+    );
+}
+
+#[test]
+fn ambiguous_card_does_not_pick_an_arbitrary_id() {
+    let label = "ストームブラスト";
+    let mut reader = Reader::new(vec![(10131320, label.into()), (10831310, label.into())]).unwrap();
+    assert_eq!(reader.parse_play(label), None);
+    assert_eq!(unresolved("×3"), None);
+    assert_eq!(
+        unresolved("結晶:新カード"),
+        Some((0, "新カード".to_owned(), "結晶"))
+    );
+    assert_eq!(reader.unknown_total(true, "プレイ", label.into(), 2), 2);
+    reader.clear_list();
+    assert_eq!(reader.unknown_total(true, "プレイ", label.into(), 1), 2);
+    assert_eq!(
+        reader.unknown_total(true, "プレイ", "新カード".into(), 1),
+        3
+    );
+    assert_eq!(reader.unknown_total(false, "プレイ", label.into(), 1), 1);
+}
+
+#[test]
+#[ignore = "requires the supplied five-row play list and Japanese OCR"]
+fn unregistered_list_image() {
+    let frame = image::open(std::env::var_os("NOTES_PLAY_IMAGE").unwrap())
+        .unwrap()
+        .to_rgba8();
+    let img = Image {
+        w: frame.width() as usize,
+        h: frame.height() as usize,
+        data: frame.into_raw(),
+    };
+    let mut reader = Reader::new(vec![]).unwrap();
+    assert!(reader.rows(&img).unwrap().is_empty());
+    reader.clear_list();
+    assert!(reader.rows(&img).unwrap().is_empty());
+    let rows = reader.rows(&img).unwrap();
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|(side, id, name, _, _)| *side == "自分" && *id == 0 && name == UNKNOWN)
+    );
+    for (action, total) in [("結晶", 2), ("プレイ", 3)] {
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.4 == action)
+                .map(|row| row.3)
+                .max(),
+            Some(total)
+        );
+    }
+    assert!(reader.rows(&img).unwrap().is_empty());
+}
+
+impl Reader {
+    // Only public log entries naming one unambiguous card are evidence of a draw.
+    fn drawn(&self, text: &str) -> Option<(u32, String)> {
+        let s = text.trim_end_matches(['。', '!']);
+        let name = ["を引いた", "を1枚引いた", "をドローした"]
+            .iter()
+            .find_map(|suffix| s.strip_suffix(suffix))?;
+        self.names
+            .get(name.trim_matches(['『', '』', '「', '」']))?
+            .clone()
+    }
+    pub fn public_draws(&self, img: &Image) -> Res<Vec<(&'static str, u32, String)>> {
+        let mut draws = vec![];
+        let borders = img.area(90, 115, 220, 355, 1);
+        let sides: Vec<_> = borders
+            .chunks_exact(220 * 4)
+            .map(|line| {
+                // OCR buffer is BGRA. Log rows have blue (mine) or red (opponent) rails.
+                let mut blue = 0;
+                let mut red = 0;
+                for p in line.chunks_exact(4) {
+                    if p[0] > 120 && p[0].saturating_sub(p[2]) > 60 {
+                        blue += 1;
+                    }
+                    if p[2] > 120 && p[2].saturating_sub(p[0]) > 60 {
+                        red += 1;
+                    }
+                }
+                if blue > 190 {
+                    Some("自分")
+                } else if red > 190 {
+                    Some("相手")
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (i, side) in sides.iter().copied().enumerate() {
+            let Some(side) = side else { continue };
+            if i > 0 && sides[i - 1].is_some()
+                || !(35..=41).any(|d| sides.get(i + d) == Some(&Some(side)))
+            {
+                continue;
+            }
+            let words = read(&self.engine, &img.area(79, 118 + i, 355, 30, 3), 1065)?;
+            for word in words {
+                if let Some((id, name)) = self.drawn(&word) {
+                    draws.push((side, id, name));
+                }
+            }
+        }
+        Ok(draws)
+    }
+}
+#[test]
+fn explicit_draw_only() {
+    let reader = Reader::new(vec![
+        (1, "カード".into()),
+        (2, "同名".into()),
+        (3, "同名".into()),
+    ])
+    .unwrap();
+    assert_eq!(reader.drawn("カードを引いた").unwrap().0, 1);
+    assert_eq!(reader.drawn("カードをドローした").unwrap().0, 1);
+    for s in [
+        "同名を引いた",
+        "カードをプレイした",
+        "カードを手札に加えた",
+        "1枚引いた",
+    ] {
+        assert!(reader.drawn(s).is_none());
+    }
+}
+#[test]
+#[ignore = "local OCR banner and log fixtures"]
+fn outcome_and_draw_image() {
+    let mut reader = Reader::new(vec![(10001110, "不屈のファイター".into())]).unwrap();
+    for (file, outcome) in [("win", "勝利"), ("loss", "敗北")] {
+        let f = image::open(
+            std::path::PathBuf::from(std::env::var_os("NOTES_LABELS").unwrap())
+                .join(format!("{file}.png")),
+        )
+        .unwrap()
+        .into_rgba8();
+        let img = Image {
+            w: f.width() as usize,
+            h: f.height() as usize,
+            data: f.into_raw(),
+        };
+        let mut v = Verdict::default();
+        let labels = reader.labels(&img).unwrap();
+        assert_eq!(v.read(&labels, 0), None);
+        assert_eq!(
+            v.read(&reader.labels(&img).unwrap(), 1500),
+            Some(outcome),
+            "{labels:?}"
+        );
+        assert_eq!(
+            reader.public_draws(&img).unwrap(),
+            vec![("相手", 10001110, "不屈のファイター".into())]
+        );
     }
 }

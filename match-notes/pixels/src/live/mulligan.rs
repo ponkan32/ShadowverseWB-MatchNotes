@@ -211,14 +211,8 @@ fn opening_replay() {
     }
     drop(live);
     worker.join().unwrap();
-    let db = rusqlite::Connection::open(base.join("history.sqlite3")).unwrap();
-    let (id, first): (String, String) = db
-        .query_row("select session,first from sessions", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    let note: Value =
-        serde_json::from_slice(&std::fs::read(base.join(id).join("notes.json")).unwrap()).unwrap();
+    let note = super::saved_note(&base);
+    let first = note["first"].as_str().unwrap();
     eprintln!(
         "frames={n} first={first} classes={} {}",
         note["mine"], note["opponent"]
@@ -256,6 +250,6 @@ fn opening_replay() {
     }
     assert_eq!(note["first"], expected["first"]);
     assert_eq!(note["first"], first);
-    drop(db);
+
     std::fs::remove_dir_all(base).unwrap();
 }

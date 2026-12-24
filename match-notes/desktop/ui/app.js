@@ -9,7 +9,7 @@ const sideLabel=side=>!side||side==="不明"?"-":side;
 $("side").replaceChildren(...["相手","自分","不明"].map(side=>new Option(sideLabel(side),side)));
 const origins={"不明":"-","デッキ":"ドロー","生成":"トークン"};
 $("origin").replaceChildren(...Object.entries(origins).map(([value,label])=>new Option(label,value)));
-choices("action",["プレイ","結晶","進化","超進化","攻撃","公開","ターン開始","ターン終了","マリガン","初手","交換","キープ","交換後","その他","画面表示","ログ"]);
+choices("action",["プレイ","結晶","進化","超進化","攻撃","公開","ドロー","ターン開始","ターン終了","マリガン","初手","交換","キープ","交換後","その他","画面表示","ログ"]);
 const meta=["mine","opponent","first","result"];
 const date=id=>id.slice(0,4)+"/"+id.slice(4,6)+"/"+id.slice(6,8)+"　"+id.slice(9,11)+":"+id.slice(11,13);
 const elapsed=t=>Math.floor(t/1000)+"秒";
@@ -39,7 +39,7 @@ function select(g){
  draft.events.forEach((e,i)=>{
  const tr=node("tr","");tr.onclick=()=>edit(i);
  const name=node("td",e.name||"—");
- const b=node("button","編集");
+ const b=node("button",unresolved(e)?"カードを指定":"編集");
  tr.append(node("td",elapsed(e.ms)),node("td",e.turn||"—"),node("td",sideLabel(e.side),e.side==="自分"?"me":e.side==="相手"?"opp":""),node("td",e.action),name,node("td",""));tr.lastChild.append(b);$("rows").append(tr)
  });mode()
 }
@@ -52,6 +52,20 @@ async function save(){
 for(const k of meta)$(k).oninput=()=>{dirty=true;message("未保存の変更があります")};
 window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=true}};
 const fields=["turn","side","action","origin"];
+const isToken=id=>id>=90000000&&id<100000000;
+const unresolved=e=>!e.card&&e.name?.trim()==="不明なカード";
+function observedKey(e){
+ if(e.side!=="相手"||e.origin?.trim()==="生成"||isToken(e.card))return null;
+ if(e.card)return e.card;
+ return unresolved(e)?null:e.name?.trim()||null
+}
+function showWarnings(warnings){
+ $("warnings").hidden=!warnings.length;
+ text("warningCount",warnings.length+" 件の記録に関するお知らせ");
+ $("warnings").open=warnings.length>0;
+ $("warningList").replaceChildren(...warnings.map(w=>node("li",w)))
+}
+
 function cardChoices(rows){
  const counts=new Map(),seen=new Map();
  for(const [,name] of rows)counts.set(name,(counts.get(name)||0)+1);
@@ -66,9 +80,11 @@ function edit(i){
  for(const k of fields)$(k).value=e[k]??"";
  if(!$("side").value)$("side").value="不明";
  $("seconds").value=Math.floor(e.ms/1000);
- $("origin").value=e.origin||"不明";
+ $("origin").value=isToken(e.card)?"生成":e.origin||"不明";
  $("card").value=cards.find(([id])=>id===e.card)?.[2]||e.name||"";
- $("remove").hidden=i<0;$("edit").showModal()
+ $("cardHelp").hidden=!unresolved(e);
+ $("remove").hidden=i<0;$("edit").showModal();
+ if(unresolved(e))$("card").select()
 }
 $("apply").onclick=act(async()=>{
  const e={...draft.events[editing]};
@@ -82,6 +98,7 @@ $("apply").onclick=act(async()=>{
  const found=cards.find(([, ,label])=>input===label);
  if(input&&!found&&input!==e.name)throw Error("候補からカードを選択してください");
  if(found||!input)[e.card,e.name]=found||[0,""];
+ if(isToken(e.card))e.origin="生成";
  const before=draft.events.slice();if(editing<0)draft.events.push(e);else draft.events[editing]=e;
  draft.events.sort((a,b)=>a.ms-b.ms);dirty=true;
  try{await save()}catch(error){draft.events=before;throw error}
@@ -103,9 +120,9 @@ function stats(){
  text("summary",games.length+" 戦　 "+w+" 勝　 "+l+" 敗　 勝率 "+(w+l?(100*w/(w+l)).toFixed(1)+"%":"—"));
  const data=new Map();
  for(const g of games)for(const e of g.note.events){
- if(e.side!=="相手"||e.origin==="生成"||!e.card)continue;
- if(!data.has(e.card))data.set(e.card,{name:e.name,seen:new Set(),deck:new Set(),first:Infinity,rows:[]});
- const c=data.get(e.card);c.seen.add(g);c.rows.push([g,e]);if(e.origin==="デッキ")c.deck.add(g);
+ const key=observedKey(e);if(key===null)continue;
+ if(!data.has(key))data.set(key,{name:e.name,seen:new Set(),deck:new Set(),first:Infinity,rows:[]});
+ const c=data.get(key);c.seen.add(g);c.rows.push([g,e]);if(e.origin?.trim()==="デッキ")c.deck.add(g);
  if(e.turn&&["プレイ","結晶","攻撃","進化","超進化"].includes(e.action))c.first=Math.min(c.first,e.turn)
  }
  $("freq").replaceChildren();for(const c of [...data.values()].sort((a,b)=>b.seen.size-a.seen.size)){
@@ -230,13 +247,13 @@ act(async()=>{
  renderScore();
  const state=await invoke("live_status");
  if(state){follow(state);return}
- const data=await invoke("library");notes=data.notes;cards=cardChoices(data.cards);
+ const data=await invoke("library");notes=data.notes;cards=cardChoices(data.cards);showWarnings(data.warnings);
  if(!sessionStorage.getItem(scoreKey))
   sessionStorage.setItem(scoreKey,JSON.stringify({after:notes[0]?.id||""}));
  $("catalog").replaceChildren(...cards.map(([, ,label])=>new Option(label,label)));
  select(notes[0]);mode();
  if(data.test && notes[0]?.note.events.length && await invoke("test_mode")==="edit")edit(0);
- if(data.test && !notes.length){
+ if(data.test && !notes.length && !data.warnings.length){
    const target=await invoke("test_mode");
    if(target==="settings"){$("settings").click();return}
    if(target==="background"){

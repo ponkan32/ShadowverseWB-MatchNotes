@@ -97,7 +97,11 @@ pub fn export(base: &std::path::Path) -> R<()> {
             let origin = origin.trim();
             row["origin"] = json!(if origin.is_empty() { "不明" } else { origin });
             let name = field(&row, "name").trim().to_owned();
-            if row["side"] == "相手" && row["origin"] != "生成" && (card > 0 || !name.is_empty())
+            // Keep the original event even when it cannot identify a deck card.
+            if row["side"] == "相手"
+                && origin != "生成"
+                && !(90_000_000..100_000_000).contains(&card)
+                && (card > 0 || !matches!(name.as_str(), "" | "不明なカード"))
             {
                 let key = (
                     opp.clone(),

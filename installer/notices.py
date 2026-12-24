@@ -15,6 +15,7 @@ for name in ("desktop", "pixels"):
 
 texts = {}
 with Path("build/THIRD-PARTY-NOTICES.txt").open("w", encoding="utf-8") as out:
+    print(Path("LICENSE").read_text(encoding="utf-8"), file=out)
     print("Third-party software notices\n", file=out)
     for key, package in sorted(packages.items()):
         root = Path(package["manifest_path"]).parent

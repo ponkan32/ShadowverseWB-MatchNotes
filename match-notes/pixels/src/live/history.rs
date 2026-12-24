@@ -1,103 +1,139 @@
 use super::*;
-use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
+#[path = "../../../atomic_save.rs"]
+mod atomic_save;
+
 pub struct History {
-    db: Connection,
-    id: String,
     dir: PathBuf,
     events: Vec<Value>,
     first: &'static str,
     decks: [&'static str; 2],
+    result: String,
 }
+
 impl History {
     pub fn open(root: PathBuf) -> Res<Self> {
         fs::create_dir_all(&root)?;
-        let db = Connection::open(root.join("history.sqlite3"))?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA foreign_keys=ON;
- CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY NOT NULL,mine TEXT NOT NULL,opponent TEXT NOT NULL,first TEXT NOT NULL,result TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS events(session TEXT NOT NULL REFERENCES sessions(session) ON DELETE CASCADE,seq INTEGER NOT NULL,ms INTEGER NOT NULL,turn INTEGER NOT NULL,side TEXT NOT NULL,action TEXT NOT NULL,card INTEGER NOT NULL,name TEXT NOT NULL,origin TEXT NOT NULL,memo TEXT NOT NULL,PRIMARY KEY(session,seq));
- CREATE INDEX IF NOT EXISTS events_card ON events(card,side,session);")?;
-        let id: String = db.query_row(
+        // Use the same local clock format as legacy IDs without opening the old history DB.
+        let clock = rusqlite::Connection::open_in_memory()?;
+        let id: String = clock.query_row(
             "SELECT strftime('%Y%m%d-%H%M%S-', 'now','localtime')||substr(strftime('%f','now'),4)",
             [],
             |r| r.get(0),
         )?;
         let dir = root.join(&id);
         fs::create_dir(&dir)?;
-        db.execute("insert into sessions values(?1,'','','不明','不明')", [&id])?;
-        eprintln!("履歴 {}", dir.display());
         let mut h = Self {
-            db,
-            id,
             dir,
             events: vec![],
             decks: ["", ""],
             first: "不明",
+            result: "不明".into(),
         };
         h.append(&[event(0, "不明", "ログ", 0, "", "解析開始")])?;
         if desktop() {
-            fs::write(root.join("active"), &h.id)?;
+            fs::write(root.join("active"), id)?;
         }
         Ok(h)
     }
     pub fn len(&self) -> usize {
         self.events.len()
     }
+
     pub fn confirm(&mut self, index: usize, action: &str) -> Res<()> {
         if self.events[index]["action"] != action {
-            self.db.execute(
-                "UPDATE events SET action=?1 WHERE session=?2 AND seq=?3",
-                params![action, self.id, index],
-            )?;
+            let old = self.events[index]["action"].take();
             self.events[index]["action"] = json!(action);
-            self.append(&[])?;
+            if let Err(e) = self.persist() {
+                self.events[index]["action"] = old;
+                return Err(e);
+            }
         }
         Ok(())
     }
     pub fn verified_order(&mut self, first: &'static str) -> Res<()> {
-        if self.first == first {
-            return Ok(());
+        if self.first != first {
+            let old = self.first;
+            self.first = first;
+            if let Err(e) = self.persist() {
+                self.first = old;
+                return Err(e);
+            }
         }
-        self.first = first;
-        self.append(&[])
+        Ok(())
     }
     pub fn set_order(&mut self, first: &'static str) -> Res<()> {
-        if self.first != "不明" {
-            return Ok(());
+        if self.first == "不明" {
+            self.verified_order(first)?;
         }
-        self.first = first;
-        self.append(&[])
+        Ok(())
     }
     pub fn set_classes(&mut self, classes: [&'static str; 2]) -> Res<()> {
-        if self.decks != ["", ""] || classes.contains(&"") {
-            return Ok(());
+        if self.decks == ["", ""] && !classes.contains(&"") {
+            self.decks = classes;
+            if let Err(e) = self.persist() {
+                self.decks = ["", ""];
+                return Err(e);
+            }
         }
-        self.decks = classes;
-        self.append(&[])
+        Ok(())
+    }
+    pub fn set_result(&mut self, result: &str) -> Res<()> {
+        if self.result == "不明" && matches!(result, "勝利" | "敗北" | "引分") {
+            self.result = result.to_owned();
+            if let Err(e) = self.persist() {
+                self.result = "不明".into();
+                return Err(e);
+            }
+        }
+        Ok(())
     }
     pub fn append(&mut self, events: &[Value]) -> Res<()> {
-        let tx = self.db.transaction()?;
-        for e in events {
-            tx.execute("insert into events(session,seq,ms,turn,side,action,card,name,origin,memo) values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![self.id,self.events.len(),e["ms"].as_u64(),e["turn"].as_u64(),e["side"].as_str(),e["action"].as_str(),e["card"].as_u64(),e["name"].as_str(),e["origin"].as_str(),e["memo"].as_str()])?;
-            self.events.push(e.clone());
+        let len = self.events.len();
+        self.events.extend_from_slice(events);
+        if let Err(e) = self.persist() {
+            self.events.truncate(len);
+            return Err(e);
         }
-        if events.is_empty() {
-            tx.execute(
-                "UPDATE sessions SET mine=?1,opponent=?2,first=?3 WHERE session=?4",
-                params![self.decks[0], self.decks[1], self.first, self.id],
-            )?;
-        }
-        let tmp = self.dir.join("notes.json.tmp");
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(
-                &json!({"mine":self.decks[0],"opponent":self.decks[1],"first":self.first,"result":"不明","events":self.events}),
-            )?,
-        )?;
-        fs::rename(tmp, self.dir.join("notes.json"))?;
-        tx.commit()?;
         Ok(())
+    }
+    fn persist(&self) -> Res<()> {
+        let bytes = serde_json::to_vec_pretty(
+            &json!({"mine":self.decks[0],"opponent":self.decks[1],"first":self.first,"result":self.result,"events":self.events}),
+        )?;
+        atomic_save::save(&self.dir, &bytes, true)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn append_recovers_without_replaying_a_batch() {
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("notes-append-{serial}"));
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("history.sqlite3"), b"broken").unwrap();
+        let mut h = History::open(base.clone()).unwrap();
+        let tmp = h.dir.join("notes.capture.tmp");
+        fs::create_dir(&tmp).unwrap();
+        let play = [event(2, "相手", "プレイ", 1, "test", "")];
+        assert!(h.append(&play).is_err());
+        assert_eq!(h.len(), 1);
+        fs::remove_dir(tmp).unwrap();
+        h.append(&play).unwrap();
+        h.set_result("勝利").unwrap();
+        h.set_result("敗北").unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(h.dir.join("notes.json")).unwrap()).unwrap();
+        assert_eq!(saved["result"], "勝利");
+        assert_eq!(saved["events"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read(base.join("history.sqlite3")).unwrap(), b"broken");
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -1,17 +1,18 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShadowverseWB対戦ノート</title>
 <link rel="stylesheet" href="style.css">
-<header><b><i>≡</i>ShadowverseWB対戦ノート</b><button class="nav on" id="history">対戦履歴</button><button class="nav" id="stats">デッキ分析</button><span></span><output id="score" hidden title="起動後の対戦成績"></output><button id="settings">設定</button><button id="start" class="primary">●　ログ開始</button></header>
+<header><b><img src="icon.png" width="40" height="40" alt="">ShadowverseWB対戦ノート</b><button class="nav on" id="history">対戦履歴</button><button class="nav" id="stats">デッキ分析</button><span></span><output id="score" hidden title="起動後の対戦成績"></output><button id="settings">設定</button><button id="start" class="primary">●　ログ開始</button></header>
 <main><aside><div><b>対戦履歴</b><small id="size"></small></div><input id="find" placeholder="デッキ名・日付で検索"><section id="list"></section><button id="folder">保存先を開く ↗</button></aside>
-<article><div class="bar"><h1 id="title">対戦履歴</h1><button id="save" class="primary">対戦を保存</button></div>
+<article><details id="warnings" hidden><summary id="warningCount"></summary><ul id="warningList" role="alert"></ul></details>
+<div class="bar"><h1 id="title">対戦履歴</h1><button id="save" class="primary">対戦を保存</button></div>
 <section id="detail"><div class="meta"><label>自分のデッキ<input id="mine" placeholder="例：海賊ロイヤル"></label><label>相手のデッキ<input id="opponent" placeholder="デッキ名を入力"></label><label>先後<select id="first"></select></label><label>結果<select id="result"></select></label></div>
 <div class="bar"><h2>行動ログ <small id="amount"></small></h2><button id="add">＋ 行動を追加</button></div>
 <div class="scroll"><table><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード名</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section hidden id="research"><div class="meta"><label>自分のデッキ<select id="myfilter"></select></label><label>相手のデッキ<select id="oppfilter"></select></label><label>先後<select id="order"></select></label></div>
-<div id="summary"></div><h2>相手の公開カード</h2><p>トークンを除く観測率です。行を選ぶと該当する履歴を確認できます。</p>
+<div id="summary"></div><h2>相手の公開カード</h2><p>トークンと未特定のカードを除く観測率です。ドロー確認は、入手先がドローと分かった試合数です。</p>
 <div class="scroll"><table><thead><tr><th>カード</th><th>観測率</th><th>観測試合</th><th>ドロー確認</th><th>初使用</th></tr></thead><tbody id="freq"></tbody></table></div></section>
 <section id="empty" hidden><h2>まだ記録がありません</h2>ゲームを開き、右上の「ログ開始」を押してください。</section>
 <footer id="status" role="status">読み込み中…</footer></article></main>
-<dialog id="edit"><h2>行動を編集</h2><div class="form">
+<dialog id="edit"><h2>行動を編集</h2><p id="cardHelp" hidden>カード名を入力し、候補から選んでください。特定できるまではデッキ分析に含まれません。</p><div class="form">
 <label>経過（秒）<input type="number" min="0" id="seconds"></label><label>ターン<input type="number" min="0" id="turn"></label>
 <label>使用者<select id="side"></select></label><label>行動<select id="action"></select></label>
 <label>カード名<input id="card" list="catalog"><datalist id="catalog"></datalist></label><label>入手先<select id="origin"></select></label>
@@ -29,7 +30,9 @@
 <button data-color="sky"><i></i>淡い水色</button>
 <button data-color="none"><i></i>装飾なし</button>
 </div>
-<p>Windowsのキャプチャ表示はそのまま残ります。</p>
+<p>Windowsのキャプチャ表示はそのまま残ります。</p><div class="line"></div>
+<h3>カード一覧の更新</h3>
+<p>記録を停止し、アプリを閉じて最新版のインストーラーを実行してください。再起動後、新しいカードも編集画面の候補に表示されます。</p>
 <div class="bar"><small>記録方法と枠は次の対戦から適用</small><button id="prefSave" class="primary">設定を保存</button></div>
 </dialog>
 <section hidden id="live">

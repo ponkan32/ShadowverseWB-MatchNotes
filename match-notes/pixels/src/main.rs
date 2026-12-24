@@ -88,6 +88,22 @@ fn changes(a: &[u8], b: &[u8]) -> u32 {
 }
 
 fn main() -> Result<()> {
+    if let Err(e) = run() {
+        let msg = e.to_string();
+        if std::env::args().nth(1).as_deref() == Some("--desktop")
+            && let Ok(root) = live::root()
+        {
+            let _ = std::fs::write(root.join("record-error.txt"), &msg);
+        }
+        if msg.starts_with("NOTES_OCR_JA:") {
+            eprintln!("{msg}");
+            std::process::exit(42);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--pack-index") => return live::pack_index(),
         Some("--check-install") => return live::verify(),

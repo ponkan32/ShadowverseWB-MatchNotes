@@ -81,10 +81,12 @@ def export(root):
         for event in rows:
             if not event["image"]:
                 missing += 1
-            if event["side"] != "相手" or event["origin"] == "生成":
+            # Automatic notes from earlier versions often omit token provenance.
+            if (event["side"] != "相手" or event["origin"] == "生成"
+                    or 90_000_000 <= event["card"] < 100_000_000):
                 continue
             name = event["name"].strip()
-            if event["card"] or name:
+            if event["card"] or name not in ("", "不明なカード"):
                 # Different IDs can have the same name. Never guess a missing ID.
                 key = (opponent, event["card"], "" if event["card"] else name)
                 seen[key, folder.name].append(event)
@@ -133,7 +135,7 @@ def export(root):
               ("opponent", "card", "name", "games", "seen_games", "confirmed_deck_games",
                "used_games", "seen_rate"), frequency)
     print(f"{sum(games.values())}戦、イベント{len(events)}件、画像なし{missing}件。出力先 {out}")
-    print("相手カードは生成を除いた観測試合数です。デッキの採用枚数は推定していません。")
+    print("相手カードはトークンと未特定カードを除いた観測試合数です。デッキの採用枚数は推定していません。")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,15 @@
 #![windows_subsystem = "windows"]
 mod export;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+#[path = "../../atomic_save.rs"]
+mod atomic_save;
 use serde_json::{Value, json};
 use std::{
-    env, fs, os::windows::process::CommandExt, path::PathBuf, process::Command, thread,
+    env, fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
     time::Duration,
 };
 use tauri::Manager;
@@ -56,87 +62,101 @@ fn valid(s: &str) -> bool {
             }
         })
 }
-fn load(id: &str) -> R<Value> {
+fn load_at(base: &Path, id: &str) -> R<Value> {
     if !valid(id) {
         return Err("ID不正".into());
     }
-    let text = fs::read_to_string(root().join(id).join("notes.json")).map_err(err)?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(err)
+    let text = fs::read_to_string(base.join(id).join("notes.json")).map_err(err)?;
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(err)?;
+    validate(&value)?;
+    Ok(value)
+}
+fn validate(note: &Value) -> R<()> {
+    let rows = note["events"].as_array().ok_or("行動ログが不正です")?;
+    if ["first", "mine", "opponent", "result"]
+        .iter()
+        .any(|k| !note[*k].is_null() && !note[*k].is_string())
+    {
+        return Err("対戦情報が不正です".into());
+    }
+    for row in rows {
+        if !row["ms"].is_u64()
+            || ["card", "turn"]
+                .iter()
+                .any(|k| !row[*k].is_null() && !row[*k].is_u64())
+            || ["side", "action", "name", "origin", "memo"]
+                .iter()
+                .any(|k| !row[*k].is_null() && !row[*k].is_string())
+        {
+            return Err("行動ログの形式が不正です".into());
+        }
+    }
+    Ok(())
+}
+fn scan(base: &Path) -> R<(Vec<Value>, Vec<String>)> {
+    let mut notes = vec![];
+    let mut warnings = vec![];
+    for entry in fs::read_dir(base).map_err(err)? {
+        let f = match entry {
+            Ok(f) => f,
+            Err(e) => {
+                warnings.push(format!("履歴フォルダーの読み取りに失敗しました。{e}"));
+                continue;
+            }
+        };
+        let id = f.file_name().to_string_lossy().into_owned();
+        if !valid(&id) {
+            continue;
+        }
+        if f.path().join("notes.capture.tmp").is_file() {
+            warnings.push(format!(
+                "{id} に未反映の記録があります。保存先の notes.capture.tmp をご確認ください。"
+            ));
+        }
+        match load_at(base, &id) {
+            Ok(note) => notes.push(json!({"id":id,"note":note})),
+            Err(reason) => warnings.push(format!("{id}/notes.json を開けませんでした。{reason}")),
+        }
+    }
+    if let Ok(message) = fs::read_to_string(base.join("record-error.txt"))
+        && !message.trim().is_empty()
+    {
+        warnings.insert(0, format!("前回の記録が中断されました。{}", message.trim()));
+    }
+    notes.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    Ok((notes, warnings))
 }
 #[tauri::command]
 fn library() -> R<Value> {
     let _guard = lock()?;
-    let mut notes = vec![];
-    for folder in fs::read_dir(root()).map_err(err)? {
-        let f = folder.map_err(err)?;
-        let id = f.file_name().to_string_lossy().into_owned();
-        if valid(&id) && f.path().join("notes.json").is_file() {
-            notes.push(json!({"id":id,"note":load(&id)?}));
-        }
-    }
-    notes.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    let (notes, warnings) = scan(&root())?;
     let db = Connection::open_with_flags(
         build().join("notes-index.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(err)?;
     let mut q = db
-        .prepare("select id,name from cards order by name")
+        .prepare("select id,name from cards order by name,id")
         .map_err(err)?;
     let cards = q
         .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))
         .map_err(err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    Ok(json!({"notes":notes,"cards":cards,"test":trial()}))
+    Ok(json!({"notes":notes,"cards":cards,"warnings":warnings,"test":trial()}))
 }
 #[tauri::command]
 fn save(id: String, previous: Value, note: Value) -> R<()> {
     let _guard = lock()?;
-    if load(&id)? != previous {
+    save_at(&root(), id, previous, note)
+}
+fn save_at(base: &Path, id: String, previous: Value, note: Value) -> R<()> {
+    if load_at(base, &id)? != previous {
         return Err("別の画面で変更されています。再読み込みしてください".into());
     }
-    let events = note["events"].as_array().ok_or("イベント不正")?;
-    let mut db = Connection::open(root().join("history.sqlite3")).map_err(err)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY,mine TEXT NOT NULL,opponent TEXT NOT NULL,first TEXT NOT NULL,result TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS events(session TEXT NOT NULL REFERENCES sessions(session),seq INTEGER NOT NULL,ms INTEGER NOT NULL,turn INTEGER NOT NULL,side TEXT NOT NULL,action TEXT NOT NULL,card INTEGER NOT NULL,name TEXT NOT NULL,origin TEXT NOT NULL,memo TEXT NOT NULL,PRIMARY KEY(session,seq));").map_err(err)?;
-    let tx = db.transaction().map_err(err)?;
-    tx.execute("delete from events where session=?1", [&id])
-        .map_err(err)?;
-    tx.execute(
-        "insert or replace into sessions values(?1,?2,?3,?4,?5)",
-        params![
-            id,
-            note["mine"].as_str().unwrap_or(""),
-            note["opponent"].as_str().unwrap_or(""),
-            note["first"].as_str().unwrap_or("不明"),
-            note["result"].as_str().unwrap_or("不明")
-        ],
-    )
-    .map_err(err)?;
-    for (i, e) in events.iter().enumerate() {
-        tx.execute(
-            "insert into events values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![
-                id,
-                i,
-                e["ms"].as_u64(),
-                e["turn"].as_u64().unwrap_or(0),
-                e["side"].as_str().unwrap_or("不明"),
-                e["action"].as_str().unwrap_or("その他"),
-                e["card"].as_u64().unwrap_or(0),
-                e["name"].as_str().unwrap_or(""),
-                e["origin"].as_str().unwrap_or("不明"),
-                e["memo"].as_str().unwrap_or("")
-            ],
-        )
-        .map_err(err)?;
-    }
-    let dir = root().join(id);
-    let tmp = dir.join("notes.json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&note).map_err(err)?).map_err(err)?;
-    fs::rename(tmp, dir.join("notes.json")).map_err(err)?;
-    tx.commit().map_err(err)
+    validate(&note)?;
+    let data = serde_json::to_vec_pretty(&note).map_err(err)?;
+    atomic_save::save(&base.join(id), &data, false).map_err(err)
 }
 #[tauri::command]
 fn folder() -> R<()> {
@@ -205,7 +225,7 @@ fn live_status() -> R<Value> {
         .created()
         .map_err(err)?;
     let elapsed = start.elapsed().unwrap_or_default().as_millis() as u64;
-    Ok(json!({"id":id,"ms":elapsed,"events":load(&id)?["events"]}))
+    Ok(json!({"id":id,"ms":elapsed,"events":load_at(&root(),&id)?["events"]}))
 }
 
 #[tauri::command]
@@ -230,6 +250,64 @@ async fn stop_live(id: String) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sandbox(label: &str) -> PathBuf {
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("notes-test-{label}-{serial}"));
+        fs::create_dir(&base).unwrap();
+        base
+    }
+    const GOOD: &str = "20260101-123456-789";
+    const BAD: &str = "20260101-123456-790";
+    #[test]
+    fn invalid_session_does_not_hide_rest() {
+        let dir = sandbox("read");
+        for (id, data) in [
+            (GOOD, r#"{"events":[]}"#),
+            (BAD, "{"),
+            ("20260101-123456-791", r#"{"events":[null]}"#),
+        ] {
+            fs::create_dir(dir.join(id)).unwrap();
+            fs::write(dir.join(id).join("notes.json"), data).unwrap();
+        }
+        let (notes, warnings) = scan(&dir).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["id"], GOOD);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|line| line.contains(BAD)));
+        assert_eq!(
+            fs::read_to_string(dir.join(BAD).join("notes.json")).unwrap(),
+            "{"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn broken_legacy_db_does_not_block_edit() {
+        let dir = sandbox("save");
+        let prev = json!({"events":[]});
+        let edited = json!({"events":[],"result":"勝利"});
+        fs::create_dir(dir.join(GOOD)).unwrap();
+        fs::write(dir.join(GOOD).join("notes.json"), prev.to_string()).unwrap();
+        fs::write(dir.join("history.sqlite3"), b"corrupt").unwrap();
+        save_at(&dir, GOOD.into(), prev.clone(), edited.clone()).unwrap();
+        assert!(save_at(&dir, GOOD.into(), prev.clone(), prev).is_err());
+        assert_eq!(load_at(&dir, GOOD).unwrap(), edited);
+        assert_eq!(fs::read(dir.join("history.sqlite3")).unwrap(), b"corrupt");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn error_marker_survives_reload() {
+        let dir = sandbox("error");
+        fs::write(dir.join("record-error.txt"), "保存失敗").unwrap();
+        assert!(startup_error(Some(42), &dir).contains("日本語"));
+        assert!(startup_error(Some(1), &dir).contains("保存失敗"));
+        for _ in 0..2 {
+            assert!(scan(&dir).unwrap().1[0].contains("保存失敗"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn session_path_guard() {
         assert!(valid("20260101-123456-789"));
@@ -238,10 +316,26 @@ mod tests {
     }
 }
 
+fn startup_error(code: Option<i32>, base: &Path) -> String {
+    if code == Some(42) {
+        return "日本語の文字認識を初期化できません。Windows の言語設定で日本語の OCR を追加してください。".into();
+    }
+    if let Ok(msg) = fs::read_to_string(base.join("record-error.txt"))
+        && !msg.trim().is_empty()
+    {
+        return format!("記録を開始できません。{}", msg.trim());
+    }
+    "記録を開始できません。ゲームを1つだけ開き、最小化を解除してください。".into()
+}
 #[tauri::command]
 async fn record(app: tauri::AppHandle) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || {
-        drop(lock()?);
+        let guard = lock()?;
+        let marker = root().join("record-error.txt");
+        if marker.exists() {
+            fs::write(marker, b"").map_err(err)?;
+        }
+        drop(guard);
         let prefs = preferences();
         let mut cmd = Command::new(build().join("notes-rust/release/swb-pixels.exe"));
         if !trial() {
@@ -254,20 +348,12 @@ async fn record(app: tauri::AppHandle) -> R<()> {
             .creation_flags(0x00000008)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(err)?;
         for _ in 0..300 {
-            if child.try_wait().map_err(err)?.is_some() {
-                let out = child.wait_with_output().map_err(err)?;
-                return Err(format!(
-                    "記録を開始できません。ゲームを1つだけ開き、最小化を解除してください。{}",
-                    if String::from_utf8_lossy(&out.stderr).contains("Ocr") {
-                        "Windowsの日本語の文字認識を追加してください。"
-                    } else {
-                        ""
-                    }
-                ));
+            if let Some(status) = child.try_wait().map_err(err)? {
+                return Err(startup_error(status.code(), &root()));
             }
             if fs::read_to_string(root().join("ready")).ok() == Some(child.id().to_string()) {
                 if prefs["background"] == true {

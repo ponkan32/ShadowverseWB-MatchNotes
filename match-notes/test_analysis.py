@@ -69,6 +69,25 @@ class Reports(unittest.TestCase):
         self.assertEqual(matchups["後攻"]["losses"], "1")
         self.assertEqual(matchups["不明"]["win_rate_decisive"], "")
 
+    def test_unknown_origins_and_unresolved_cards_stay_in_history_only(self):
+        play = dict(ms=10, action="プレイ", side="相手", origin="不明")
+        folder = self.match(1, "後攻", "不明", [
+            dict(play, card=90001110, name="ゴブリン"),
+            dict(play, card=90064220, name="エイラの祈祷", origin="デッキ"),
+            dict(play, card=0, name="不明なカード"),
+            dict(play, card=10131320, name="ストームブラスト"),
+            dict(play, card=10831310, name="ストームブラスト"),
+            dict(play, card=10021310, name="メイドの作法", origin="生成"),
+        ])
+        original = (folder / "notes.json").read_bytes()
+        self.run_cli()
+        self.assertEqual((folder / "notes.json").read_bytes(), original)
+        self.assertEqual(len(self.rows("events.csv")), 6)
+        for report in ("opponent_cards.csv", "opponent_first_use.csv"):
+            self.assertEqual([row["card"] for row in self.rows(report)], ["10131320", "10831310"])
+        self.assertTrue(all(row["confirmed_deck_games"] == "0"
+                            for row in self.rows("opponent_cards.csv")))
+
     def test_missing_id_and_invalid_session(self):
         self.run_cli()
         self.assertEqual(self.rows("events.csv"), [])

@@ -4,7 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
+#[path = "../matcher.rs"]
+mod matcher;
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -16,10 +17,7 @@ type Res<T> = std::result::Result<T, ErrBox>;
 type Hit = (u32, String, u32);
 
 struct Index {
-    store: Store<()>,
-    mem: Memory,
-    base: usize,
-    closest: TypedFunc<i32, i32>,
+    features: matcher::Catalog,
     cards: Vec<(u32, String)>,
 }
 
@@ -92,15 +90,7 @@ impl Index {
         #[cfg(test)]
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/notes-rust/release");
-        let engine = Engine::default();
-        let module = Module::from_file(&engine, dir.join("matcher.wasm"))?;
-        let mut store = Store::new(&engine, ());
-        let instance = Instance::new(&mut store, &module, &[])?;
-        let mem = instance.get_memory(&mut store, "memory").ok_or("memory")?;
-        let base = instance
-            .get_typed_func::<(), i32>(&mut store, "base")?
-            .call(&mut store, ())? as usize;
-        let closest = instance.get_typed_func::<i32, i32>(&mut store, "closest")?;
+        let mut descriptors = Vec::new();
         let db = rusqlite::Connection::open_with_flags(
             dir.join("../../notes-index.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -117,25 +107,26 @@ impl Index {
             if cards.len() > 4096 {
                 return Err("too many cards".into());
             }
-            mem.write(&mut store, base + cards.len() * 1728, &features)?;
+            descriptors.push(matcher::decode(&features));
         }
         if cards.is_empty() {
             return Err("empty catalog".into());
         }
         Ok(Self {
-            store,
-            mem,
-            base,
-            closest,
+            features: matcher::Catalog::new(descriptors),
             cards,
         })
     }
     fn lookup(&mut self, art: &[u8], stride: usize) -> Res<Option<Hit>> {
-        self.mem
-            .write(&mut self.store, self.base, &descriptor(art, stride))?;
-        let code = self
-            .closest
-            .call(&mut self.store, self.cards.len() as i32)? as u32;
+        let q = matcher::decode(&descriptor(art, stride));
+        #[cfg(test)]
+        let code = if std::env::var_os("NOTES_FORCE_PORTABLE").is_some() {
+            matcher::portable(&q, &self.features.rows)
+        } else {
+            self.features.closest(&q)
+        };
+        #[cfg(not(test))]
+        let code = self.features.closest(&q);
         if code == 0 {
             return Ok(None);
         }
@@ -153,6 +144,8 @@ struct Live {
     next_probe: u64,
     next_ocr: u64,
     next_order: u64,
+    list_check: Option<u64>,
+    log_check: Option<u64>,
     last: Vec<Vec<u8>>,
     mulligan: mulligan::Mulligan,
     hit: Option<Hit>,
@@ -167,13 +160,19 @@ struct Flags {
     index: Index,
     done: Arc<AtomicBool>,
 }
+const REF_W: usize = 960;
+const REF_H: usize = 530;
+fn axis(i: usize, scale: usize, size: usize, reference: usize) -> f32 {
+    (((i as f32 + 0.5) * size as f32 / (reference * scale) as f32) - 0.5)
+        .clamp(0., size.saturating_sub(1) as f32)
+}
 fn crop(src: &[u8], width: usize, height: usize, pitch: usize, rect: [usize; 4]) -> Vec<u8> {
     let [x, y, w, h] = rect;
     let mut out = Vec::with_capacity(w * h * 4);
     for j in y..y + h {
-        let line = &src[((2 * j + 1) * height / 1060) * pitch..];
+        let line = &src[((2 * j + 1) * height / (2 * REF_H)) * pitch..];
         for i in x..x + w {
-            let k = ((2 * i + 1) * width / 1920) * 4;
+            let k = ((2 * i + 1) * width / (2 * REF_W)) * 4;
             out.extend_from_slice(&line[k..k + 4]);
         }
     }
@@ -246,6 +245,8 @@ impl Live {
             next_probe: 0,
             next_ocr: 0,
             next_order: 0,
+            list_check: None,
+            log_check: None,
             last: vec![vec![]; 7],
             mulligan: Default::default(),
             hit: None,
@@ -350,11 +351,25 @@ impl Live {
                 .sum::<i32>()
                 / 135
         };
-        let list = self.board
+        let panel = self.board
             && (blue(&left) - blue(&right)).abs() > 45
-            && blue(&left).max(blue(&right)) > 135
-            && dirty(&mut self.last[5], get([48, 120, 443, 349]));
+            && blue(&left).max(blue(&right)) > 135;
+        let closed = !panel && !self.last[5].is_empty();
+        let list = if !panel {
+            self.last[5].clear();
+            self.list_check = None;
+            false
+        } else if dirty(&mut self.last[5], get([48, 120, 443, 349])) {
+            self.list_check = Some(ms + 120);
+            true
+        } else if self.list_check.is_some_and(|due| ms >= due) {
+            self.list_check = None;
+            true
+        } else {
+            false
+        };
         let mut probe = Probe::default();
+        probe.closed = closed;
         probe.mulligan = selecting && (aux || hand.is_some());
         if self.board && !selecting && ms >= self.next_probe {
             self.next_probe = ms + 120;
@@ -404,12 +419,21 @@ impl Live {
                     .count()
                     > 400;
             } else {
-                probe.log = get([54, 82, 98, 21])
+                let log_open = get([54, 82, 98, 21])
                     .chunks_exact(4)
                     .filter(|p| blue(p))
                     .count()
-                    > 1700
-                    && dirty(&mut self.last[6], get([175, 235, 185, 77]));
+                    > 1700;
+                if !log_open {
+                    self.log_check = None;
+                    self.last[6].clear();
+                } else if dirty(&mut self.last[6], get([65, 115, 378, 355])) {
+                    probe.log = true;
+                    self.log_check = Some(ms + 120);
+                } else if self.log_check.is_some_and(|due| ms >= due) {
+                    probe.log = true;
+                    self.log_check = None;
+                }
             }
         }
         let img = if probe.mulligan || aux || list || probe.enlarged || probe.center || probe.log {
@@ -431,7 +455,8 @@ impl Live {
             aux,
             order,
         };
-        if packet.probe.side.is_some()
+        if packet.probe.closed
+            || packet.probe.side.is_some()
             || packet.hand.is_some()
             || packet.play.is_some()
             || packet.img.is_some()
@@ -450,7 +475,7 @@ impl Live {
 fn desktop() -> bool {
     std::env::args().nth(1).as_deref() == Some("--desktop")
 }
-fn root() -> Result<std::path::PathBuf> {
+pub(super) fn root() -> Result<std::path::PathBuf> {
     if desktop()
         && let Some(path) = std::env::var_os("NOTES_TRIAL")
     {
@@ -513,7 +538,7 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
     let style = std::env::var("NOTES_FRAME").unwrap_or_else(|_| "pearl".into());
     let mut frame = border::Border::new(hwnd, &style);
     let start = Instant::now();
-    while !done.load(Ordering::Relaxed) && !capture.is_finished() {
+    while !done.load(Ordering::Relaxed) && !worker.is_finished() && !capture.is_finished() {
         if let Some(b) = &mut frame {
             b.tick();
         }
@@ -543,6 +568,7 @@ use serde_json::Value;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 #[derive(Default)]
 struct Probe {
+    closed: bool,
     mulligan: bool,
     side: Option<&'static str>,
     center: bool,
@@ -581,7 +607,15 @@ struct Packet {
     order: Option<&'static str>,
 }
 fn event(ms: u64, side: &str, action: &str, id: u32, name: &str, memo: &str) -> Value {
-    json!({"ms":ms,"side":side,"turn":0,"action":action,"card":id,"name":name,"origin":"不明","memo":memo})
+    let origin = if (90_000_000..100_000_000).contains(&id) {
+        "生成"
+    } else if id != 0 && matches!(action, "初手" | "交換" | "キープ" | "交換後" | "ドロー")
+    {
+        "デッキ"
+    } else {
+        "不明"
+    };
+    json!({"ms":ms,"side":side,"turn":0,"action":action,"card":id,"name":name,"origin":origin,"memo":memo})
 }
 fn process(rx: Receiver<Packet>, cards: Vec<(u32, String)>, record: bool) -> Res<()> {
     let destination = if record {
@@ -608,6 +642,10 @@ fn process_to(
     let mut turns = Turns::default();
     let mut central = None;
     let mut evolution = None;
+    let mut verdict = Verdict::default();
+    let mut previous_draws = Vec::new();
+    let mut last_log = 0;
+    let mut confirmed_draws = std::collections::HashSet::new();
     while let Ok(Packet {
         probe,
         count,
@@ -619,6 +657,9 @@ fn process_to(
         order,
     }) = rx.recv()
     {
+        if probe.closed {
+            reader.clear_list();
+        }
         last = ms;
         if let Some(root) = &destination
             && hist.is_none()
@@ -666,6 +707,21 @@ fn process_to(
                     events.push(e);
                 }
                 evolution = Some((side, id, ms));
+            }
+            if probe.log {
+                let draws = reader.public_draws(img)?;
+                for (side, id, name) in &draws {
+                    if ms.saturating_sub(last_log) <= 800
+                        && previous_draws.contains(&(*side, *id, name.clone()))
+                        && confirmed_draws.insert((*side, *id))
+                    {
+                        let mut e = event(ms, side, "ドロー", *id, name, "バトルログで初確認");
+                        e["turn"] = json!(turns.number(side));
+                        events.push(e);
+                    }
+                }
+                previous_draws = draws;
+                last_log = ms;
             }
             if probe.log
                 && let Some(h) = hist.as_mut()
@@ -753,7 +809,13 @@ fn process_to(
                 }
             }
             if aux {
-                for label in reader.labels(&img)? {
+                let labels = reader.labels(&img)?;
+                if let Some(result) = verdict.read(&labels, ms)
+                    && let Some(h) = hist.as_mut()
+                {
+                    h.set_result(result)?;
+                }
+                for label in labels {
                     if seen
                         .insert(label.clone(), ms)
                         .is_some_and(|t| ms - t < 3500)
@@ -802,7 +864,65 @@ mod tests {
         assert!(dirty(&mut a, vec![14; 8]));
     }
     #[test]
-    fn wasm_catalog() {
+    #[ignore = "explicit benchmark"]
+    fn timed_catalog() {
+        let mut idx = Index::load().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/notes-cards.sqlite3");
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let mut stmt = db.prepare("select id,png from cards order by id").unwrap();
+        let imgs: Vec<_> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .map(|r| {
+                let (id, b) = r.unwrap();
+                (
+                    id,
+                    image::load_from_memory(&b)
+                        .unwrap()
+                        .resize_exact(133, 168, image::imageops::FilterType::CatmullRom)
+                        .to_rgba8(),
+                )
+            })
+            .collect();
+        let mut times = vec![];
+        for i in 0..8 {
+            let start = Instant::now();
+            let hits: Vec<_> = imgs
+                .iter()
+                .map(|(_, im)| idx.lookup(im, 532).unwrap().map(|h| (h.0, h.2)))
+                .collect();
+            let us = start.elapsed().as_micros();
+            if i > 0 {
+                times.push(us);
+            }
+            if let Ok(out) = std::env::var("NOTES_BENCH_OUTPUT") {
+                if i == 0 {
+                    std::fs::write(out, serde_json::to_vec(&hits).unwrap()).unwrap();
+                }
+            }
+            assert_eq!(hits.len(), imgs.len());
+            if i == 0 {
+                println!(
+                    "correct {} rejected {} of {}",
+                    imgs.iter()
+                        .zip(&hits)
+                        .filter(|((id, _), h)| h.is_some_and(|x| x.0 == *id))
+                        .count(),
+                    hits.iter().filter(|v| v.is_none()).count(),
+                    imgs.len()
+                );
+            }
+        }
+        times.sort();
+        println!("catalog us {times:?}");
+    }
+    #[test]
+    fn native_catalog() {
         let mut index = Index::load().unwrap();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../build/notes-cards.sqlite3");
@@ -856,6 +976,11 @@ mod tests {
                 .resize_exact(133, 168, image::imageops::FilterType::CatmullRom)
                 .to_rgba8();
             total += 1;
+            let query = matcher::decode(&descriptor(&img, 532));
+            assert_eq!(
+                matcher::portable(&query, &index.features.rows),
+                index.features.closest(&query)
+            );
             let output = index.lookup(&img, 532).unwrap();
             assert_eq!(output, second.lookup(&img, 532).unwrap());
             match output {
@@ -958,14 +1083,7 @@ mod tests {
             drop(state);
             let output = worker.join().unwrap();
             if record {
-                let index = rusqlite::Connection::open(base.join("history.sqlite3")).unwrap();
-                let session: String = index
-                    .query_row("select session from sessions", [], |r| r.get(0))
-                    .unwrap();
-                let note: Value = serde_json::from_slice(
-                    &std::fs::read(base.join(session).join("notes.json")).unwrap(),
-                )
-                .unwrap();
+                let note = saved_note(&base);
                 let actual: Vec<_> = note["events"]
                     .as_array()
                     .unwrap()
@@ -974,19 +1092,15 @@ mod tests {
                     .cloned()
                     .collect();
                 assert_eq!(actual, reference);
-                let mut q = index
-                    .prepare("select card,side,ms from events where action='プレイ' order by seq")
-                    .unwrap();
-                let saved: Vec<_> = q
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, u32>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, u64>(2)?,
-                        ))
+                let saved: Vec<_> = actual
+                    .iter()
+                    .map(|v| {
+                        (
+                            v["card"].as_u64().unwrap() as u32,
+                            v["side"].as_str().unwrap().to_owned(),
+                            v["ms"].as_u64().unwrap(),
+                        )
                     })
-                    .unwrap()
-                    .map(|v| v.unwrap())
                     .collect();
                 assert_eq!(saved.len(), 60);
                 for (j, (id, side, ms)) in saved.iter().enumerate() {
@@ -1009,5 +1123,66 @@ mod tests {
                 assert_eq!(reference.len(), 60);
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn saved_note(base: &std::path::Path) -> Value {
+    let paths: Vec<_> = std::fs::read_dir(base)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("notes.json"))
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap()
+}
+
+#[derive(Default)]
+struct Verdict {
+    pending: Option<(&'static str, u64)>,
+    done: bool,
+}
+impl Verdict {
+    fn read(&mut self, labels: &[String], ms: u64) -> Option<&'static str> {
+        if self.done {
+            return None;
+        }
+        let win = labels
+            .iter()
+            .any(|x| matches!(x.as_str(), "勝利" | "VICTORY" | "WIN"));
+        let loss = labels
+            .iter()
+            .any(|x| matches!(x.as_str(), "敗北" | "DEFEAT" | "LOSE"));
+        if win == loss {
+            self.pending = None;
+            return None;
+        }
+        let result = if win { "勝利" } else { "敗北" };
+        if self
+            .pending
+            .is_some_and(|(r, t)| r == result && (400..=3500).contains(&ms.saturating_sub(t)))
+        {
+            self.done = true;
+            return Some(result);
+        }
+        self.pending = Some((result, ms));
+        None
+    }
+}
+#[test]
+fn verdict_and_origins() {
+    let mut v = Verdict::default();
+    assert_eq!(v.read(&["WIN".into(), "敗北".into()], 0), None);
+    assert_eq!(v.read(&["DEFEAT".into()], 1000), None);
+    assert_eq!(v.read(&["勝利".into()], 2500), None);
+    assert_eq!(v.read(&["VICTORY".into()], 4000), Some("勝利"));
+    assert_eq!(v.read(&["敗北".into()], 5500), None);
+    for (id, a, o) in [
+        (90001110, "プレイ", "生成"),
+        (10001110, "初手", "デッキ"),
+        (10001110, "プレイ", "不明"),
+    ] {
+        assert_eq!(event(1, "自分", a, id, "", "")["origin"], o);
     }
 }

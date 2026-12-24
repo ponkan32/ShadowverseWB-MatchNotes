@@ -13,13 +13,17 @@ const SECOND: [u32; 32] = [
 ];
 
 fn glyph(src: &[u8], w: usize, h: usize, pitch: usize, x: usize, big: bool) -> Option<bool> {
-    // Sample the enlarged reveal and settled cards in 1924 x 1126 reference coordinates.
-    let (dx, dy, top) = if big { (62, 50, 375) } else { (20, 21, 480) };
+    // Sample the enlarged reveal and settled cards in the common 960 × 530 space (thousandths of a pixel).
+    let (dx, dy, top) = if big {
+        (3094, 2353, 176510)
+    } else {
+        (998, 988, 225932)
+    };
     let mut rows = [0u64; 64];
     for (j, row) in rows.iter_mut().enumerate() {
-        let y = (top * 10 + j * dy) * h / 11260;
+        let y = (top + j * dy) * h / (1000 * super::REF_H);
         for i in 0..40 {
-            let col = (x * 10 + i * dx) * w / 19240;
+            let col = (x + i * dx) * w / (1000 * super::REF_W);
             let k = y * pitch + col * 4;
             let lit = if big {
                 src[k] > 244 && src[k + 1] > 240 && src[k + 2] > 204
@@ -55,7 +59,7 @@ fn glyph(src: &[u8], w: usize, h: usize, pitch: usize, x: usize, big: bool) -> O
 }
 
 pub fn detect(src: &[u8], w: usize, h: usize, pitch: usize) -> Option<&'static str> {
-    for (big, left, right) in [(false, 639, 1151), (true, 275, 1243)] {
+    for (big, left, right) in [(false, 318836, 574304), (true, 137214, 620208)] {
         if let Some(first) = glyph(src, w, h, pitch, left, big)
             && glyph(src, w, h, pitch, right, big) == Some(!first)
         {
