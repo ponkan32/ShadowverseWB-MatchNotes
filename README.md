@@ -1,6 +1,6 @@
 # ShadowverseWB対戦ノート
 
-**[⬇ Windows 11 用のインストーラーをダウンロード（約10 MB）](https://github.com/ponkan32/ShadowverseWB-MatchNotes/releases/latest/download/ShadowverseWB-MatchNotes-Setup-x64.exe)**
+**[⬇ Windows 11 用インストーラー v0.3.0 をダウンロード（約10.9 MB）](https://github.com/ponkan32/ShadowverseWB-MatchNotes/releases/download/v0.3.0/ShadowverseWB-MatchNotes-Setup-x64.exe)**
 
 対戦中に使ったカードを自動で記録し、あとから自分と相手のデッキや勝率を振り返れる非公式アプリです。ゲームの操作は行いません。
 
