@@ -7,6 +7,8 @@
 [Setup]
 #ifdef IsolatedTest
 AppId=ShadowverseWB-MatchNotes-IsolatedTest
+Uninstallable=no
+UsePreviousAppDir=no
 #else
 AppId={{432F8459-889F-4B43-97AD-34D389CE46E8}
 #endif
@@ -21,7 +23,9 @@ DefaultDirName={userdocs}\ShadowverseWB-MatchNotes-IsolatedTest
 DefaultDirName={userdocs}\ShadowverseWB-MatchNotes
 #endif
 DisableDirPage=no
+#ifndef IsolatedTest
 UsePreviousAppDir=yes
+#endif
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 DisableReadyPage=no

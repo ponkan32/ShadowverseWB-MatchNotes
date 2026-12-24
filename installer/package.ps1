@@ -21,6 +21,8 @@ foreach ($file in 'build/vcruntime140.dll','build/MicrosoftEdgeWebview2Setup.exe
 if ($LASTEXITCODE) { throw "Failed to generate notices" }
 & .venv/Scripts/python.exe installer/check_payload.py
 if ($LASTEXITCODE) { throw "Unexpected installer contents" }
+& .venv/Scripts/python.exe installer/check_startup.py --installed
+if ($LASTEXITCODE) { throw "Startup or isolated install verification failed" }
 & build/inno/ISCC.exe installer/setup.iss
 if ($LASTEXITCODE) { throw "Installer build failed" }
 Get-FileHash build/dist/ShadowverseWB-MatchNotes-Setup-x64.exe

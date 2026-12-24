@@ -18,16 +18,36 @@ type R<T> = Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn build() -> PathBuf {
-    env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .into()
+fn artifact_root(exe: &Path) -> R<&Path> {
+    exe.ancestors()
+        .nth(3)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "実行ファイルの配置を確認できません".into())
+}
+fn build() -> R<PathBuf> {
+    artifact_root(&env::current_exe().map_err(err)?).map(Path::to_owned)
+}
+fn worker() -> R<Command> {
+    Ok(Command::new(
+        build()?.join("notes-rust/release/swb-pixels.exe"),
+    ))
+}
+fn startup_check(full: bool) -> R<()> {
+    if read_cards()?.is_empty() {
+        return Err("empty card catalog".into());
+    }
+    let status = worker()?
+        .arg(if full {
+            "--check-install"
+        } else {
+            "--check-layout"
+        })
+        .status()
+        .map_err(err)?;
+    if !status.success() {
+        return Err(format!("worker failed: {status}"));
+    }
+    Ok(())
 }
 fn trial() -> bool {
     env::args().nth(1).as_deref() == Some("--verify-capture")
@@ -130,8 +150,12 @@ fn scan(base: &Path) -> R<(Vec<Value>, Vec<String>)> {
 fn library() -> R<Value> {
     let _guard = lock()?;
     let (notes, warnings) = scan(&root())?;
+    let cards = read_cards()?;
+    Ok(json!({"notes":notes,"cards":cards,"warnings":warnings,"test":trial()}))
+}
+fn read_cards() -> R<Vec<(u32, String)>> {
     let db = Connection::open_with_flags(
-        build().join("notes-index.sqlite3"),
+        build()?.join("notes-index.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(err)?;
@@ -143,7 +167,7 @@ fn library() -> R<Value> {
         .map_err(err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    Ok(json!({"notes":notes,"cards":cards,"warnings":warnings,"test":trial()}))
+    Ok(cards)
 }
 #[tauri::command]
 fn save(id: String, previous: Value, note: Value) -> R<()> {
@@ -250,6 +274,19 @@ async fn stop_live(id: String) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_from_executable() {
+        for root in [
+            r"C:\src\build",
+            r"D:\任意の 場所\対戦ノート",
+            r"\\server\share\notes",
+        ] {
+            let dir = Path::new(root);
+            let exe = dir.join("notes-desktop/release/match-notes.exe");
+            assert_eq!(artifact_root(&exe).unwrap(), dir);
+        }
+        assert!(artifact_root(Path::new("match-notes.exe")).is_err());
+    }
     fn sandbox(label: &str) -> PathBuf {
         let serial = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -337,7 +374,7 @@ async fn record(app: tauri::AppHandle) -> R<()> {
         }
         drop(guard);
         let prefs = preferences();
-        let mut cmd = Command::new(build().join("notes-rust/release/swb-pixels.exe"));
+        let mut cmd = worker()?;
         if !trial() {
             cmd.env_remove("NOTES_TRIAL");
         }
@@ -390,6 +427,13 @@ fn stop_prompt() -> bool {
     unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x124) == 6 }
 }
 fn main() {
+    if let Some(mode @ ("--check-layout" | "--check-install")) = env::args().nth(1).as_deref() {
+        if let Err(reason) = startup_check(mode == "--check-install") {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--export-reports") {
         if lock().and_then(|_guard| export::export(&root())).is_err() {
             std::process::exit(1)

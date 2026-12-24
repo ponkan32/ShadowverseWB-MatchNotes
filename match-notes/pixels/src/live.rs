@@ -72,6 +72,13 @@ pub fn pack_index() -> Result<()> {
     Ok(())
 }
 
+/// Validate the on-disk descriptors independently of the optional Japanese OCR engine.
+pub fn check_layout() -> Result<()> {
+    Index::load().map_err(|e| e.to_string())?;
+    println!("OK");
+    Ok(())
+}
+
 pub fn verify() -> Result<()> {
     let idx = Index::load().map_err(|e| e.to_string())?;
     if idx.cards.len() != include_str!("../../card_ids.txt").lines().count() {
@@ -1186,3 +1193,6 @@ fn verdict_and_origins() {
         assert_eq!(event(1, "自分", a, id, "", "")["origin"], o);
     }
 }
+
+#[cfg(test)]
+mod regression;

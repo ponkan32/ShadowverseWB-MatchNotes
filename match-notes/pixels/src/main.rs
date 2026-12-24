@@ -106,6 +106,7 @@ fn main() -> Result<()> {
 fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--pack-index") => return live::pack_index(),
+        Some("--check-layout") => return live::check_layout(),
         Some("--check-install") => return live::verify(),
         _ => {}
     }
