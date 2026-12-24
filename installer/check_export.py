@@ -23,7 +23,8 @@ def reports(root):
 
 
 with tempfile.TemporaryDirectory(prefix="対戦ノート ") as tmp:
-    root = Path(tmp)
+    root = Path(tmp) / "SWB-MatchNotes"
+    root.mkdir()
     for i,result in enumerate(["敗北","勝利","勝利","引分","不明"]):
         folder = root / f'20000101-123456-{i:03}'
         folder.mkdir()
@@ -39,7 +40,15 @@ with tempfile.TemporaryDirectory(prefix="対戦ノート ") as tmp:
     expected=reports(root)
     assert len(expected)==5
     (root/'reports').rename(root/'expected')
-    subprocess.run([exe,"--verify-export"],env={**os.environ,'NOTES_TRIAL':str(root)},check=True)
+    cmd = [exe, "--export-reports"]
+    env = {**os.environ, "LOCALAPPDATA": tmp}
+    if os.name == "nt":
+        import msvcrt
+        with (root / "capture.lock").open("wb") as handle:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            assert subprocess.run(cmd, env=env, timeout=15).returncode == 1
+            assert not (root / "reports").exists()
+    subprocess.run(cmd, env=env, check=True, timeout=15)
     got=reports(root)
     assert got.keys()==expected.keys()
     for key in expected:

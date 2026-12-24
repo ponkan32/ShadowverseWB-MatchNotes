@@ -148,7 +148,7 @@ pub fn export(base: &std::path::Path) -> R<()> {
         let used = rows.iter().find(|r| {
             matches!(
                 r["action"].as_str(),
-                Some("プレイ" | "進化" | "超進化" | "攻撃")
+                Some("プレイ" | "結晶" | "進化" | "超進化" | "攻撃")
             )
         });
         let confirmed = usize::from(rows.iter().any(|r| r["origin"] == "デッキ"));

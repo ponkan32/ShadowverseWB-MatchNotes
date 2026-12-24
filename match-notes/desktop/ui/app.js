@@ -5,13 +5,22 @@ const act=(fn)=>async()=>{try{await fn()}catch(e){message(String(e));if($("edit"
 function node(tag,s,cls=""){const n=document.createElement(tag);n.textContent=s;n.className=cls;return n}
 function choices(id,values){$(id).replaceChildren(...values.map(v=>new Option(v,v)))}
 choices("first",["不明","先攻","後攻"]);choices("result",["不明","勝利","敗北","引分"]);
-choices("side",["相手","自分","不明"]);choices("origin",["不明","デッキ","生成"]);
-choices("action",["プレイ","進化","超進化","攻撃","公開","ターン終了","マリガン","その他","画面表示","ログ"]);
+const sideLabel=side=>!side||side==="不明"?"-":side;
+$("side").replaceChildren(...["相手","自分","不明"].map(side=>new Option(sideLabel(side),side)));
+const origins={"不明":"-","デッキ":"ドロー","生成":"トークン"};
+$("origin").replaceChildren(...Object.entries(origins).map(([value,label])=>new Option(label,value)));
+choices("action",["プレイ","結晶","進化","超進化","攻撃","公開","ターン開始","ターン終了","マリガン","初手","交換","キープ","交換後","その他","画面表示","ログ"]);
 const meta=["mine","opponent","first","result"];
 const date=id=>id.slice(0,4)+"/"+id.slice(4,6)+"/"+id.slice(6,8)+"　"+id.slice(9,11)+":"+id.slice(11,13);
-const elapsed=t=>[Math.floor(t/60000),Math.floor(t/1000)%60].map(n=>String(n).padStart(2,"0")).join(":");
+const elapsed=t=>Math.floor(t/1000)+"秒";
 const deck=v=>v?.trim()||"不明";
+function logCount(events){
+ const decisions=events.filter(e=>e.side==="自分"&&["交換","キープ"].includes(e.action));
+ const summary=decisions.length===4?"　"+decisions.filter(e=>e.action==="交換").length+"枚交換":"";
+ return events.length+" 件"+summary
+}
 function list(){
+ renderScore();
  text("size",notes.length+" 戦");$("list").replaceChildren();
  for(const g of notes){
  const n=g.note,title=deck(n.mine)+" vs "+deck(n.opponent);
@@ -26,12 +35,12 @@ function select(g){
  if(!g){message("画像・動画は保存しません");return}
  draft=structuredClone(g.note);text("title",date(g.id));
  for(const k of meta)$(k).value=draft[k]??"";
- text("amount",draft.events.length+" 件");$("rows").replaceChildren();
+ text("amount",logCount(draft.events));$("rows").replaceChildren();
  draft.events.forEach((e,i)=>{
  const tr=node("tr","");tr.onclick=()=>edit(i);
- const name=node("td",e.name||"");if(e.memo)name.append(node("small",e.memo));
+ const name=node("td",e.name||"—");
  const b=node("button","編集");
- tr.append(node("td",elapsed(e.ms)),node("td",e.turn||"—"),node("td",e.side,e.side==="自分"?"me":e.side==="相手"?"opp":""),node("td",e.action),name,node("td",""));tr.lastChild.append(b);$("rows").append(tr)
+ tr.append(node("td",elapsed(e.ms)),node("td",e.turn||"—"),node("td",sideLabel(e.side),e.side==="自分"?"me":e.side==="相手"?"opp":""),node("td",e.action),name,node("td",""));tr.lastChild.append(b);$("rows").append(tr)
  });mode()
 }
 async function save(){
@@ -42,20 +51,37 @@ async function save(){
 }
 for(const k of meta)$(k).oninput=()=>{dirty=true;message("未保存の変更があります")};
 window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=true}};
-const fields=["ms","turn","side","action","origin","memo"];
+const fields=["turn","side","action","origin"];
+function cardChoices(rows){
+ const counts=new Map(),seen=new Map();
+ for(const [,name] of rows)counts.set(name,(counts.get(name)||0)+1);
+ return rows.map(([id,name])=>{
+  const index=(seen.get(name)||0)+1;
+  seen.set(name,index);
+  return [id,name,counts.get(name)>1?name+"（"+index+"）":name]
+ })
+}
 function edit(i){
- editing=i;const e=draft.events[i]||{ms:draft.events.at(-1)?.ms||0,turn:0,side:"相手",action:"プレイ",origin:"不明",memo:""};
+ editing=i;const e=draft.events[i]||{ms:draft.events.at(-1)?.ms||0,turn:0,side:"相手",action:"プレイ",origin:"不明"};
  for(const k of fields)$(k).value=e[k]??"";
- $("card").value=e.card?e.name+" · "+e.card:e.name||"";$("remove").hidden=i<0;$("edit").showModal()
+ if(!$("side").value)$("side").value="不明";
+ $("seconds").value=Math.floor(e.ms/1000);
+ $("origin").value=e.origin||"不明";
+ $("card").value=cards.find(([id])=>id===e.card)?.[2]||e.name||"";
+ $("remove").hidden=i<0;$("edit").showModal()
 }
 $("apply").onclick=act(async()=>{
  const e={...draft.events[editing]};
  for(const k of fields)e[k]=$(k).value;
- for(const k of ["ms","turn"]){e[k]=Number(e[k]);if(!Number.isSafeInteger(e[k])||e[k]<0)throw Error("時刻とターンには整数を入力してください")}
+ const seconds=$("seconds").valueAsNumber;
+ e.turn=$("turn").valueAsNumber;
+ if(!Number.isSafeInteger(seconds)||!Number.isSafeInteger(seconds*1000)||seconds<0||!Number.isSafeInteger(e.turn)||e.turn<0)
+  throw Error("経過秒とターンには0以上の整数を入力してください");
+ if(Math.floor(e.ms/1000)!==seconds)e.ms=seconds*1000;
  const input=$("card").value.trim();
- const found=cards.filter(([id,n])=>input===String(id)||input===n||input===n+" · "+id);
- if(input&&found.length!==1)throw Error("候補からカードを選択してください");
- [e.card,e.name]=found[0]||[0,""];
+ const found=cards.find(([, ,label])=>input===label);
+ if(input&&!found&&input!==e.name)throw Error("候補からカードを選択してください");
+ if(found||!input)[e.card,e.name]=found||[0,""];
  const before=draft.events.slice();if(editing<0)draft.events.push(e);else draft.events[editing]=e;
  draft.events.sort((a,b)=>a.ms-b.ms);dirty=true;
  try{await save()}catch(error){draft.events=before;throw error}
@@ -80,19 +106,41 @@ function stats(){
  if(e.side!=="相手"||e.origin==="生成"||!e.card)continue;
  if(!data.has(e.card))data.set(e.card,{name:e.name,seen:new Set(),deck:new Set(),first:Infinity,rows:[]});
  const c=data.get(e.card);c.seen.add(g);c.rows.push([g,e]);if(e.origin==="デッキ")c.deck.add(g);
- if(e.turn&&["プレイ","攻撃","進化","超進化"].includes(e.action))c.first=Math.min(c.first,e.turn)
+ if(e.turn&&["プレイ","結晶","攻撃","進化","超進化"].includes(e.action))c.first=Math.min(c.first,e.turn)
  }
  $("freq").replaceChildren();for(const c of [...data.values()].sort((a,b)=>b.seen.size-a.seen.size)){
  const tr=node("tr","");for(const s of [c.name,(100*c.seen.size/games.length).toFixed(1)+"%",c.seen.size+"/"+games.length,c.deck.size,isFinite(c.first)?"T"+c.first:"—"])tr.append(node("td",s));
- tr.onclick=()=>{text("ename",c.name);$("sources").replaceChildren();for(const [g,e] of c.rows){const b=node("button",date(g.id)+"　"+elapsed(e.ms)+"　"+e.action+"　"+e.origin);b.onclick=()=>{$("evidence").close();select(g)};$("sources").append(b)}$("evidence").showModal()};$("freq").append(tr)
+ tr.onclick=()=>{text("ename",c.name);$("sources").replaceChildren();for(const [g,e] of c.rows){const b=node("button",date(g.id)+"　"+elapsed(e.ms)+"　"+e.action+"　"+(origins[e.origin]||"-"));b.onclick=()=>{$("evidence").close();select(g)};$("sources").append(b)}$("evidence").showModal()};$("freq").append(tr)
  }
  message("勝率は勝敗が確定した試合だけで計算します。")
 }
 for(const id of ["myfilter","oppfilter","order"])$(id).onchange=stats;
 $("back").onclick=()=>$("evidence").close();
-$("folder").onclick=act(()=>invoke("folder",{export:false}));
-$("export").onclick=act(async()=>{await save();await invoke("folder",{export:true});message("CSV・JSONL を出力しました")});
+$("folder").onclick=act(()=>invoke("folder"));
 let prefs, color, active, pollHandle, busy=false;
+const scoreKey="match-session";
+function sessionScore(games,after){
+ let wins=0,losses=0,draws=0;
+ for(const {id,note} of games){
+  if(id<=after)continue;
+  if(note.result==="勝利")wins++;
+  if(note.result==="敗北")losses++;
+  if(note.result==="引分")draws++;
+ }
+ const rate=wins+losses?(100*wins/(wins+losses)).toFixed(1)+"%":"-";
+ return wins+"勝 "+losses+"敗"+(draws?" "+draws+"分":"")+"　勝率 "+rate
+}
+function renderScore(){
+ const session=JSON.parse(sessionStorage.getItem(scoreKey));
+ if(!session)return;
+ if(notes){
+  session.label=sessionScore(notes,session.after);
+  sessionStorage.setItem(scoreKey,JSON.stringify(session));
+  localStorage.setItem(scoreKey,JSON.stringify(session))
+ }
+ $("score").hidden=!prefs.score;
+ text("score",session.label)
+}
 function help() {
  text("modeHelp",$("background").checked?
   "オン：記録を始めるとこの画面が閉じます。もう一度アプリを開くと停止できます。":
@@ -108,34 +156,40 @@ function mode(){
    "自分と相手の行動をこの画面に表示します。終了時は「記録停止」を押してください。");
  message(prefs.background?"バックグラウンド記録 · 停止時はアプリをもう一度開いてください。":"リアルタイム表示 · 記録中もログを確認できます。")
 }
-$("settings").onclick=()=>{$("background").checked=prefs.background;help();pick(prefs.frame);$("prefs").showModal()};
+$("settings").onclick=()=>{$("showScore").checked=prefs.score;$("background").checked=prefs.background;help();pick(prefs.frame);$("prefs").showModal()};
 $("background").onchange=help;
 document.querySelectorAll("[data-color]").forEach(b=>b.onclick=()=>pick(b.dataset.color));
 $("prefClose").onclick=()=>$("prefs").close();
 $("prefSave").onclick=act(async()=>{
- const next={background:$("background").checked,frame:color};
- await invoke("set_settings",next);prefs=next;$("prefs").close();mode()
+ const next={score:$("showScore").checked,background:$("background").checked,frame:color};
+ await invoke("set_settings",next);prefs=next;renderScore();$("prefs").close();mode()
 });
 function displayLive(state){
  active=state.id;
  document.querySelector("main").hidden=true;
  $("live").hidden=false;
- for(const k of ["settings","stats","history","export"])$(k).hidden=true;
+ for(const k of ["settings","stats","history"])$(k).hidden=true;
  $("start").classList.add("stop");text("start","■　記録停止");
  text("timer",elapsed(state.ms));
+ const turn=state.events.findLast(e=>e.action==="ターン開始"&&e.turn);
+ text("currentTurn",turn?sideLabel(turn.side)+" "+turn.turn+"ターン目":"ターン -");
  const lines=$("lines");
+ for(let i=0;i<lines.children.length && i<state.events.length;i++){
+   const cell=lines.children[i].cells[3];
+   if(cell.textContent!==state.events[i].action)cell.textContent=state.events[i].action
+ }
  for(const e of state.events.slice(lines.children.length)){
    const row=node("tr","");
-   const name=node("td",e.name||e.memo||"—");
-   if(e.name&&e.memo)name.append(node("small",e.memo));
-   row.append(node("td",elapsed(e.ms)),node("td",e.side==="不明"?"—":e.side,e.side==="相手"?"opp":e.side==="自分"?"me":""),node("td",e.action),name);
+   const name=node("td",e.name||"—");
+
+   row.append(node("td",elapsed(e.ms)),node("td",e.turn||"—"),node("td",sideLabel(e.side),e.side==="相手"?"opp":e.side==="自分"?"me":""),node("td",e.action),name);
    lines.append(row);
    if($("follow").checked)$("feed").scrollTop=$("feed").scrollHeight
  }
  for(const [id,side] of [["meTotal","自分"],["oppTotal","相手"]]){
-   text(id,state.events.filter(e=>e.side===side&&e.action==="プレイ").length)
+   text(id,state.events.filter(e=>e.side===side&&["プレイ","結晶"].includes(e.action)).length)
  }
- text("evTotal",state.events.length)
+ text("evTotal",logCount(state.events))
 }
 $("follow").onchange=()=>{if($("follow").checked)$("feed").scrollTop=$("feed").scrollHeight};
 async function update(){
@@ -171,15 +225,21 @@ $("yes").onclick=act(async()=>{
 });
 act(async()=>{
  prefs=await invoke("settings");
+ if(prefs.resumed && !sessionStorage.getItem(scoreKey) && localStorage.getItem(scoreKey))
+  sessionStorage.setItem(scoreKey,localStorage.getItem(scoreKey));
+ renderScore();
  const state=await invoke("live_status");
  if(state){follow(state);return}
- const data=await invoke("library");notes=data.notes;cards=data.cards;
- $("catalog").replaceChildren(...cards.map(([id,n])=>new Option(n,n+" · "+id)));
+ const data=await invoke("library");notes=data.notes;cards=cardChoices(data.cards);
+ if(!sessionStorage.getItem(scoreKey))
+  sessionStorage.setItem(scoreKey,JSON.stringify({after:notes[0]?.id||""}));
+ $("catalog").replaceChildren(...cards.map(([, ,label])=>new Option(label,label)));
  select(notes[0]);mode();
+ if(data.test && notes[0]?.note.events.length && await invoke("test_mode")==="edit")edit(0);
  if(data.test && !notes.length){
    const target=await invoke("test_mode");
    if(target==="settings"){$("settings").click();return}
-   if(target==="live" || target==="cycle"){
+   if(target==="background"){
     $("settings").click();$("background").click();await $("prefSave").onclick();
    }
    $("start").click();

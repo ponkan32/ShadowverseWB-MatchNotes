@@ -139,13 +139,8 @@ fn save(id: String, previous: Value, note: Value) -> R<()> {
     tx.commit().map_err(err)
 }
 #[tauri::command]
-fn folder(export: bool) -> R<()> {
-    let mut path = root();
-    if export {
-        let _guard = lock()?;
-        export::export(&path)?;
-        path.push("reports");
-    }
+fn folder() -> R<()> {
+    let path = root();
     if !trial() {
         Command::new("explorer.exe")
             .arg(path)
@@ -164,16 +159,20 @@ fn preferences() -> Value {
         Some("none") => "none",
         _ => "pearl",
     };
-    json!({"background":config["background"].as_bool().unwrap_or(true),"frame":frame})
+    json!({"background":config["background"].as_bool().unwrap_or(false),"frame":frame,"score":config["score"].as_bool().unwrap_or(true)})
 }
+
+static RESUMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[tauri::command]
 fn settings() -> Value {
-    preferences()
+    let mut prefs = preferences();
+    prefs["resumed"] = json!(RESUMED.get().copied().unwrap_or(false));
+    prefs
 }
 
 #[tauri::command]
-fn set_settings(background: bool, frame: String) -> R<()> {
+fn set_settings(background: bool, frame: String, score: bool) -> R<()> {
     if !matches!(frame.as_str(), "pearl" | "sky" | "none") {
         return Err("選択できない色です".into());
     }
@@ -181,7 +180,7 @@ fn set_settings(background: bool, frame: String) -> R<()> {
     let tmp = root().join("settings.tmp");
     fs::write(
         &tmp,
-        json!({"background":background,"frame":frame}).to_string(),
+        json!({"background":background,"frame":frame,"score":score}).to_string(),
     )
     .map_err(err)?;
     fs::rename(tmp, root().join("settings.json")).map_err(err)
@@ -305,14 +304,13 @@ fn stop_prompt() -> bool {
     unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x124) == 6 }
 }
 fn main() {
-    if env::args().nth(1).as_deref() == Some("--verify-export")
-        && let Some(folder) = env::var_os("NOTES_TRIAL")
-    {
-        if export::export(&PathBuf::from(folder)).is_err() {
+    if env::args().nth(1).as_deref() == Some("--export-reports") {
+        if lock().and_then(|_guard| export::export(&root())).is_err() {
             std::process::exit(1)
         }
         return;
     }
+    let _ = RESUMED.set(active_id().is_some());
     let attach = preferences()["background"] == false && active_id().is_some();
     if !attach && lock().is_err() {
         if !stop_prompt() {

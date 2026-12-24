@@ -149,10 +149,12 @@ struct Live {
     start: Instant,
     deadline: Instant,
     count: u64,
+    board: bool,
+    next_probe: u64,
     next_ocr: u64,
+    next_order: u64,
     last: Vec<Vec<u8>>,
-    slots: [Option<Hit>; 4],
-    hand: bool,
+    mulligan: mulligan::Mulligan,
     hit: Option<Hit>,
     pending: Option<(u32, i32)>,
     active: Option<(u32, i32)>,
@@ -240,10 +242,12 @@ impl Live {
             start: now,
             deadline: now,
             count: 0,
+            board: false,
+            next_probe: 0,
             next_ocr: 0,
-            last: vec![vec![]; 6],
-            slots: Default::default(),
-            hand: false,
+            next_order: 0,
+            last: vec![vec![]; 7],
+            mulligan: Default::default(),
             hit: None,
             pending: None,
             active: None,
@@ -254,19 +258,29 @@ impl Live {
         let get = |rect| crop(src, w, h, pitch, rect);
         self.count += 1;
 
-        let mut hand = None;
-        if !self.hand {
-            for (k, x) in [139, 292, 445, 598].into_iter().enumerate() {
-                if dirty(&mut self.last[k], get([x, 301, 133, 168])) {
-                    self.slots[k] = self.flags.index.lookup(&self.last[k], 532)?;
-                }
-            }
-            if self.slots.iter().all(Option::is_some) {
-                self.hand = true;
-                hand = Some(self.slots.clone());
-            }
+        let (selecting, hand) = self.mulligan.scan(ms, &get, &mut self.flags.index)?;
+        // Wait for the three horizontal menu bars before interpreting the turn button.
+        if !self.board && !selecting {
+            let icon = get([36, 29, 22, 46]);
+            let rows: Vec<bool> = icon
+                .chunks_exact(88)
+                .map(|row| {
+                    row.chunks_exact(4)
+                        .filter(|p| p[0] > 165 && p[1] > 150 && p[2] > 115)
+                        .count()
+                        >= 17
+                })
+                .collect();
+            let starts: Vec<_> = rows
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, v)| (!v[0] && v[1]).then_some(i))
+                .collect();
+            self.board = starts
+                .windows(3)
+                .any(|r| (7..=10).contains(&(r[1] - r[0])) && (7..=10).contains(&(r[2] - r[1])));
         }
-        if dirty(&mut self.last[4], get([770, 54, 143, 178])) {
+        if self.board && dirty(&mut self.last[4], get([770, 54, 143, 178])) {
             self.hit = None;
             for y in [0, 5, 10] {
                 for x in [0, 5, 10] {
@@ -307,7 +321,21 @@ impl Live {
             self.active = None;
         }
         self.pending = key;
-        let aux = ms >= self.next_ocr;
+        if selecting || self.mulligan.started() || play.is_some() {
+            self.next_order = u64::MAX;
+        }
+        let order = if ms >= self.next_order {
+            let detected = order::detect(src, w, h, pitch);
+            self.next_order = if detected.is_some() {
+                u64::MAX
+            } else {
+                ms + 100
+            };
+            detected
+        } else {
+            None
+        };
+        let aux = order.is_some() || ms >= self.next_ocr;
         if aux {
             self.next_ocr = ms + 1500;
         }
@@ -322,10 +350,69 @@ impl Live {
                 .sum::<i32>()
                 / 135
         };
-        let list = (blue(&left) - blue(&right)).abs() > 45
+        let list = self.board
+            && (blue(&left) - blue(&right)).abs() > 45
             && blue(&left).max(blue(&right)) > 135
             && dirty(&mut self.last[5], get([48, 120, 443, 349]));
-        let img = if aux || list {
+        let mut probe = Probe::default();
+        probe.mulligan = selecting && (aux || hand.is_some());
+        if self.board && !selecting && ms >= self.next_probe {
+            self.next_probe = ms + 120;
+            let blue = |p: &[u8]| p[2] > 135 && p[2].saturating_sub(p[0]) > 65;
+            let button = get([840, 220, 66, 55]);
+            let pixels = || button.chunks_exact(4);
+            let white = pixels()
+                .filter(|p| p[0] > 200 && p[1] > 180 && p[2] > 155)
+                .count();
+            if white > 45 {
+                if pixels().filter(|p| blue(p)).count() > 1800 {
+                    probe.side = Some("自分")
+                } else if pixels()
+                    .filter(|p| p[0] > 100 && p[0].saturating_sub(p[2]) > 55)
+                    .count()
+                    > 1600
+                {
+                    probe.side = Some("相手")
+                }
+            }
+            // Large follower frame: green cost, blue attack, red defense and raised gold crest.
+            probe.enlarged = get([80, 90, 42, 42])
+                .chunks_exact(4)
+                .filter(|p| p[1] > 160 && p[1].saturating_sub(p[2]) > 35)
+                .count()
+                > 700
+                && get([112, 426, 24, 31])
+                    .chunks_exact(4)
+                    .filter(|p| blue(p))
+                    .count()
+                    > 120
+                && get([366, 421, 28, 32])
+                    .chunks_exact(4)
+                    .filter(|p| p[0].saturating_sub(p[2]) > 55)
+                    .count()
+                    > 130
+                && get([212, 63, 67, 30])
+                    .chunks_exact(4)
+                    .filter(|p| p[0] > 170 && p[1] > 110 && p[0] > p[2])
+                    .count()
+                    > 340;
+            if probe.side.is_some() {
+                let title = get([405, 130, 165, 20]);
+                probe.center = title
+                    .chunks_exact(4)
+                    .filter(|p| p[0] > 160 && p[1] > 105 && p[2] < 155)
+                    .count()
+                    > 400;
+            } else {
+                probe.log = get([54, 82, 98, 21])
+                    .chunks_exact(4)
+                    .filter(|p| blue(p))
+                    .count()
+                    > 1700
+                    && dirty(&mut self.last[6], get([175, 235, 185, 77]));
+            }
+        }
+        let img = if probe.mulligan || aux || list || probe.enlarged || probe.center || probe.log {
             let mut data = Vec::with_capacity(w * h * 4);
             for line in src.chunks_exact(pitch).take(h) {
                 data.extend_from_slice(&line[..w * 4]);
@@ -335,14 +422,20 @@ impl Live {
             None
         };
         let packet = Packet {
+            probe,
             count: self.count,
             ms,
             hand,
             play,
             img,
             aux,
+            order,
         };
-        if packet.hand.is_some() || packet.play.is_some() || packet.img.is_some() {
+        if packet.probe.side.is_some()
+            || packet.hand.is_some()
+            || packet.play.is_some()
+            || packet.img.is_some()
+        {
             self.flags.tx.send(packet)?;
         } else if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
             self.flags.tx.try_send(packet)
@@ -443,16 +536,49 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
 }
 mod border;
 mod history;
+mod mulligan;
 mod ocr;
+mod order;
 use serde_json::Value;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[derive(Default)]
+struct Probe {
+    mulligan: bool,
+    side: Option<&'static str>,
+    center: bool,
+    enlarged: bool,
+    log: bool,
+}
+#[derive(Default)]
+struct Turns {
+    active: Option<&'static str>,
+    pending: Option<&'static str>,
+    numbers: [u32; 2],
+}
+impl Turns {
+    fn observe(&mut self, side: &'static str, animation: bool) -> bool {
+        let stable = animation || self.pending == Some(side);
+        self.pending = Some(side);
+        if !stable || self.active == Some(side) {
+            return false;
+        }
+        self.active = Some(side);
+        self.numbers[usize::from(side == "相手")] += 1;
+        true
+    }
+    fn number(&self, side: &str) -> u32 {
+        self.numbers[usize::from(side == "相手")]
+    }
+}
 struct Packet {
+    probe: Probe,
     count: u64,
     ms: u64,
-    hand: Option<[Option<Hit>; 4]>,
+    hand: Option<mulligan::Update>,
     play: Option<(&'static str, Hit)>,
     img: Option<ocr::Image>,
     aux: bool,
+    order: Option<&'static str>,
 }
 fn event(ms: u64, side: &str, action: &str, id: u32, name: &str, memo: &str) -> Value {
     json!({"ms":ms,"side":side,"turn":0,"action":action,"card":id,"name":name,"origin":"不明","memo":memo})
@@ -473,16 +599,24 @@ fn process_to(
 ) -> Res<()> {
     let mut reader = ocr::Reader::new(cards)?;
     let mut hist = None;
+    let mut seeking_classes = true;
+    let mut previous_order = None;
     let mut last = 0;
     let mut counts = std::collections::HashMap::new();
+    let mut provisional = std::collections::HashMap::<_, Vec<(usize, u64)>>::new();
     let mut seen = std::collections::HashMap::new();
+    let mut turns = Turns::default();
+    let mut central = None;
+    let mut evolution = None;
     while let Ok(Packet {
+        probe,
         count,
         ms,
         hand,
         play,
         img,
         aux,
+        order,
     }) = rx.recv()
     {
         last = ms;
@@ -494,21 +628,83 @@ fn process_to(
                 std::fs::write(root.join("ready"), std::process::id().to_string())?;
             }
         }
+        if let (Some(h), Some(first)) = (hist.as_mut(), order) {
+            h.set_order(first)?;
+        }
         let mut events = vec![];
+        if let Some(side) = probe.side
+            && turns.observe(side, probe.enlarged || probe.center)
+        {
+            let mut marker = event(ms, side, "ターン開始", 0, "", "");
+            marker["turn"] = json!(turns.number(side));
+            events.push(marker);
+        }
+        if hand.is_some() || play.is_some() {
+            seeking_classes = false;
+        }
         if let Some(hand) = hand {
-            for (k, (id, name, score)) in hand.into_iter().flatten().enumerate() {
-                events.push(event(
-                    ms,
-                    "自分",
-                    "マリガン",
-                    id,
-                    &name,
-                    &format!("初手 {}枠 類似度 {:.3}", k + 1, score as f32 / 1000.),
-                ));
+            events.extend(hand.events(ms));
+        }
+        if let Some(img) = &img {
+            if probe.mulligan
+                && let Some(h) = hist.as_mut()
+                && let Some(first) = reader.mulligan_order(img)?
+            {
+                if previous_order == Some(first) {
+                    h.verified_order(first)?;
+                }
+                previous_order = Some(first);
+            }
+            if probe.enlarged
+                && let Some(side) = probe.side.or(turns.active)
+                && !evolution.is_some_and(|(s, _, t)| s == side && ms - t < 700)
+                && let Some((id, name)) = reader.enlarged(img)?
+            {
+                if !evolution.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 2500) {
+                    let mut e = event(ms, side, "進化", id, &name, "進化演出");
+                    e["turn"] = json!(turns.number(side));
+                    events.push(e);
+                }
+                evolution = Some((side, id, ms));
+            }
+            if probe.log
+                && let Some(h) = hist.as_mut()
+                && let Some(first) = reader.log_order(img)?
+            {
+                h.verified_order(first)?;
+            }
+            if probe.center
+                && let Some(side) = probe.side
+                && let Some((id, name)) = reader.center_crystal(img)?
+            {
+                if !central.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 1600) {
+                    let old = counts.entry((side, id, "結晶")).or_insert(0);
+                    *old += 1;
+                    if let Some((i, _)) = provisional
+                        .get_mut(&(side, id))
+                        .filter(|q| q.last().is_some_and(|(_, t)| ms - t < 1600))
+                        .and_then(Vec::pop)
+                        && let Some(h) = hist.as_mut()
+                    {
+                        h.confirm(i, "結晶")?;
+                    } else {
+                        let mut e = event(ms, side, "結晶", id, &name, "中央表示");
+                        e["turn"] = json!(turns.number(side));
+                        events.push(e);
+                    }
+                }
+                central = Some((side, id, ms));
             }
         }
-        if let Some((side, (id, name, score))) = play {
-            *counts.entry((side, id)).or_insert(0) += 1;
+        if let Some((side, (id, name, score))) = play
+            && !central.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 1600)
+        {
+            if let Some(h) = hist.as_ref() {
+                provisional
+                    .entry((side, id))
+                    .or_default()
+                    .push((h.len() + events.len(), ms));
+            }
             events.push(event(
                 ms,
                 side,
@@ -518,15 +714,38 @@ fn process_to(
                 &format!("右上の表示から推定 類似度 {:.3}", score as f32 / 1000.),
             ));
         }
+        if let Some(e) = events.last_mut()
+            && e["action"] == "プレイ"
+        {
+            e["turn"] = json!(turns.number(e["side"].as_str().unwrap()));
+        }
         if let Some(img) = img {
-            for (side, id, name, total) in reader.rows(&img)? {
-                let old = counts.entry((side, id)).or_insert(0);
+            if aux
+                && seeking_classes
+                && let Some(h) = hist.as_mut()
+                && let Some(pair) = reader.classes(&img)?
+            {
+                h.set_classes(pair)?;
+                seeking_classes = false;
+            }
+            for (side, id, name, total, action) in reader.rows(&img)? {
+                let old = counts.entry((side, id, action)).or_insert(0);
                 while *old < total {
                     *old += 1;
+                    if let Some((i, _)) = provisional.get_mut(&(side, id)).and_then(Vec::pop)
+                        && let Some(h) = hist.as_mut()
+                    {
+                        if i < h.len() {
+                            h.confirm(i, action)?;
+                        } else {
+                            events[i - h.len()]["action"] = json!(action);
+                        }
+                        continue;
+                    }
                     events.push(event(
                         ms,
                         side,
-                        "プレイ",
+                        action,
                         id,
                         &name,
                         &format!("プレイ一覧 累計{}枚目", *old),
@@ -710,6 +929,11 @@ mod tests {
             for (k, (_, art)) in cards.iter().enumerate() {
                 let mut frame = blank.clone();
                 image::imageops::replace(&mut frame, art, 775, 59);
+                for y in [34, 43, 52] {
+                    for x in 35..60 {
+                        frame.put_pixel(x, y, image::Rgba([238, 220, 190, 255]));
+                    }
+                }
                 for y in 239..268 {
                     for x in 836..908 {
                         frame.put_pixel(

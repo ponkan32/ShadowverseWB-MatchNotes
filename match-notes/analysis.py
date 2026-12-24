@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 SESSION = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]{3}")
-USES = {"プレイ", "進化", "超進化", "攻撃"}
+USES = {"プレイ", "結晶", "進化", "超進化", "攻撃"}
 EVENT_FIELDS = (
     "session", "mine", "opponent", "first", "result", "ms", "turn", "side",
     "action", "card", "name", "origin", "memo", "image",
