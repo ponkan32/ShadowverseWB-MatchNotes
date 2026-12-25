@@ -14,8 +14,10 @@ Invoke-CheckedStep $python @('-m','pip','install','--only-binary=:all:','-r','re
 New-Item -ItemType Directory -Force -Path build/notes-rust/release | Out-Null
 $complete = Test-Path -LiteralPath 'build/notes-cards.sqlite3'
 if ($complete) {
-    & $python -c "import sqlite3, pathlib; db=sqlite3.connect('file:build/notes-cards.sqlite3?mode=ro',uri=True); ids={int(i) for i in pathlib.Path('match-notes/card_ids.txt').read_text().splitlines()}; raise SystemExit(int(bool(ids-{r[0] for r in db.execute('select id from cards')})))"
-    $complete = ($LASTEXITCODE -eq 0)
+    & $python -c "import sqlite3,pathlib; db=sqlite3.connect('file:build/notes-cards.sqlite3?mode=ro',uri=True); load=lambda name:set(map(int,pathlib.Path('match-notes/'+name).read_text().split())); cached=dict(db.execute('select id,substr(png,26,1) from cards')); raise SystemExit(2 if load('card_ids.txt')-cached.keys() else int(any(cached.get(i)!=bytes([6]) for i in load('alpha-set-10011.txt'))))"
+    $cacheStatus = $LASTEXITCODE
+    $complete = ($cacheStatus -eq 0)
+    if ($cacheStatus -eq 1 -and $CardSetId -notcontains 10011) { $CardSetId += 10011 }
 }
 if ($UpdateCatalog -or !$complete -or $CardSetId.Count) {
     $catalogArgs=@('match-notes/catalog.py')

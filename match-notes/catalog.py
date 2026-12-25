@@ -35,11 +35,22 @@ def download(row, request=fetch):
     path = "/uploads/card_image/jpn/card/" + digest + ".png"
     try:
         raw = np.frombuffer(request(path), np.uint8)
-        image = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-        if image is None or min(image.shape[:2]) < 2:
-            raise ValueError("invalid image")
+        image = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+        if image is None or image.dtype != np.uint8 or min(image.shape[:2]) < 2:
+            raise ValueError("expected an 8-bit card image")
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGRA)
+        elif image.shape[2] == 3:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
         y, x = image.shape[:2]
-        half = cv2.resize(image, (x // 2, y // 2), interpolation=cv2.INTER_AREA)
+        # Filter coverage and covered light together, not the hidden RGB in transparent pixels.
+        premul = image.astype(np.float32)
+        premul[:, :, :3] *= premul[:, :, 3:] / 255
+        small = cv2.resize(premul, (x // 2, y // 2), interpolation=cv2.INTER_AREA)
+        alpha = small[:, :, 3:]
+        np.divide(small[:, :, :3] * 255, alpha, out=small[:, :, :3], where=alpha > 0)
+        half = np.rint(small).clip(0, 255).astype(np.uint8)
+        half[half[:, :, 3] == 0, :3] = 0
         ok, png = cv2.imencode(".png", half)
         if not ok:
             raise ValueError("image encoding failed")
@@ -97,13 +108,19 @@ def update(db_path, manifest, additions, request=fetch):
     with closing(sqlite3.connect(db_path)) as db:
         db.execute("create table if not exists cards(id integer primary key,name text,hash text,"
                    "url text,width integer,height integer,png blob)")
-        old = dict(db.execute("select id,hash from cards"))
+        # IHDR color type (PNG byte 25) is 6 for our new RGBA output, 2 for legacy RGB.
+        old = {cid: (digest, color_type) for cid, digest, color_type in
+               db.execute("select id,hash,substr(png,26,1) from cards")}
+        migrate = set()
         if additions and known <= old.keys():
             packs = set()  # Incremental update needs only the requested pack(s).
         items = {}
         for number in sorted(packs | additions):
             try:
-                items.update(list_cards(number, known, number in additions, request))
+                listed = list_cards(number, known, number in additions, request)
+                items.update(listed)
+                if number in additions or number == 10011:
+                    migrate.update(listed)  # Includes tokens and cross-pack references.
             except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
                 if number in additions:
                     raise ValueError(f"Cannot add set {number}: {exc}") from exc
@@ -111,7 +128,8 @@ def update(db_path, manifest, additions, request=fetch):
         wanted = known | items.keys()
         if missing := wanted - old.keys() - items.keys():
             raise ValueError(f"{len(missing)} card records unavailable. Retry setup.ps1 -UpdateCatalog.")
-        work = [row for row in items.values() if old.get(row[0]) != row[2]]
+        work = [row for cid, row in sorted(items.items()) if cid not in old
+                or old[cid][0] != row[2] or (cid in migrate and old[cid][1] != b'\x06')]
         print("images to fetch", len(work), flush=True)
         with db, ThreadPoolExecutor(6) as pool:
             for n, row in enumerate(pool.map(lambda item: download(item, request), work), 1):

@@ -29,6 +29,7 @@ fn card(n: u32) -> RgbaImage {
 fn start() -> (Live, Receiver<Packet>) {
     let (tx, rx) = sync_channel(2);
     let index = Index {
+        frames: Vec::new(),
         cards: (0..6).map(|n| (n + 1, format!("fixture-{n}"))).collect(),
         features: matcher::Catalog::new(
             (0..6)

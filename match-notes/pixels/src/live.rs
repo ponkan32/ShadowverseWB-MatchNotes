@@ -28,8 +28,8 @@ fn recording_timeout_is_six_hours() {
     assert!(recording_limit_reached(Duration::from_secs(21_601)));
 }
 
-
 struct Index {
+    frames: Vec<(usize, Vec<u8>)>,
     features: matcher::Catalog,
     cards: Vec<(u32, String)>,
 }
@@ -58,6 +58,26 @@ fn descriptor(buf: &[u8], stride: usize) -> Vec<u8> {
         .collect()
 }
 
+// Small tiles in the opaque title band, independent of the exterior background.
+fn title_tiles(buf: &[u8], stride: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(162);
+    for y in (16..28).step_by(4) {
+        for x in (32..104).step_by(4) {
+            let mut rgb = [0u16; 3];
+            for j in y..y + 4 {
+                for i in x..x + 4 {
+                    let p = &buf[j * stride + i * 4..];
+                    for c in 0..3 {
+                        rgb[c] += p[c] as u16;
+                    }
+                }
+            }
+            out.extend(rgb.map(|c| (c / 16) as u8));
+        }
+    }
+    out
+}
+
 pub fn pack_index() -> Result<()> {
     let dir = std::env::current_exe()?.parent().unwrap().join("../..");
     let source = rusqlite::Connection::open_with_flags(
@@ -66,8 +86,9 @@ pub fn pack_index() -> Result<()> {
     )?;
     let mut db = rusqlite::Connection::open(dir.join("notes-index.sqlite3"))?;
     let tx = db.transaction()?;
-    tx.execute_batch("DROP TABLE IF EXISTS cards;CREATE TABLE cards(id INTEGER PRIMARY KEY,name TEXT NOT NULL,features BLOB NOT NULL CHECK(length(features)=1728));")?;
+    tx.execute_batch("DROP TABLE IF EXISTS cards;CREATE TABLE cards(id INTEGER PRIMARY KEY,name TEXT NOT NULL,features BLOB NOT NULL CHECK(length(features)=1728), frame BLOB);")?;
     let mut stmt = source.prepare("select name,png from cards where id=?1")?;
+    let mut refs = Vec::new();
     for line in include_str!("../../card_ids.txt").lines() {
         let id: u32 = line.trim().parse()?;
         let (name, png): (String, Vec<u8>) =
@@ -75,10 +96,21 @@ pub fn pack_index() -> Result<()> {
         let image = image::load_from_memory(&png)?
             .resize_exact(133, 168, image::imageops::FilterType::Triangle)
             .to_rgba8();
+        let desc = descriptor(&image, 532);
+        refs.push((id, matcher::decode(&desc), title_tiles(&image, 532)));
         tx.execute(
-            "insert into cards values(?1,?2,?3)",
-            rusqlite::params![id, name, descriptor(&image, 532)],
+            "insert into cards(id,name,features) values(?1,?2,?3)",
+            rusqlite::params![id, name, desc],
         )?;
+    }
+    let catalog = matcher::Catalog::new(refs.iter().map(|r| r.1).collect());
+    for (id, art, tiles) in refs {
+        if catalog.closest(&art) == 0 {
+            tx.execute(
+                "update cards set frame=?1 where id=?2",
+                rusqlite::params![tiles, id],
+            )?;
+        }
     }
     tx.commit()?;
     db.execute_batch("vacuum")?;
@@ -115,13 +147,29 @@ impl Index {
             dir.join("../../notes-index.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let mut stmt = db.prepare("select id,name,features from cards order by id")?;
+        let has_frame: bool = db.query_row(
+            "select exists(select 1 from pragma_table_info('cards') where name='frame')",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = db.prepare(if has_frame {
+            "select id,name,features,frame from cards order by id"
+        } else {
+            "select id,name,features,null from cards order by id"
+        })?;
+        let mut frames = Vec::new();
         let mut rows = stmt.query([])?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next()? {
             let features: Vec<u8> = row.get(2)?;
             if features.len() != 1728 {
                 return Err("invalid descriptor".into());
+            }
+            if let Some(tiles) = row.get::<_, Option<Vec<u8>>>(3)? {
+                if tiles.len() != 162 {
+                    return Err("invalid title tiles".into());
+                }
+                frames.push((cards.len(), tiles));
             }
             cards.push((row.get(0)?, row.get(1)?));
             if cards.len() > 4096 {
@@ -133,6 +181,7 @@ impl Index {
             return Err("empty catalog".into());
         }
         Ok(Self {
+            frames,
             features: matcher::Catalog::new(descriptors),
             cards,
         })
@@ -147,7 +196,44 @@ impl Index {
         };
         #[cfg(not(test))]
         let code = self.features.closest(&q);
-        Ok(self.resolve_hit(code))
+        Ok(self.resolve_hit(self.with_title(code, &q, art, stride)))
+    }
+    fn with_title(&self, code: u32, q: &matcher::Row, pixels: &[u8], stride: usize) -> u32 {
+        if code != 0 {
+            return code;
+        }
+        let mut observed = None;
+        let (mut best, mut next, mut id, mut n) = (u32::MAX, u32::MAX, 0, 0);
+        for (i, tiles) in &self.frames {
+            let score: f32 = self.features.rows[*i]
+                .iter()
+                .zip(q)
+                .map(|(a, b)| a * b)
+                .sum();
+            if score < 0.94 {
+                continue;
+            }
+            let sample = observed.get_or_insert_with(|| title_tiles(pixels, stride));
+            let error: u32 = sample
+                .iter()
+                .zip(tiles)
+                .map(|(a, b)| a.abs_diff(*b) as u32)
+                .sum();
+            n += 1;
+            if error < best {
+                next = best;
+                best = error;
+                id = *i;
+            } else {
+                next = next.min(error);
+            }
+        }
+        // Two plausible artworks, close absolute match and clear separation; otherwise abstain.
+        if n >= 2 && best <= 162 * 12 && next - best >= 162 * 8 {
+            ((id as u32) + 1) | (940 << 16)
+        } else {
+            0
+        }
     }
     fn resolve_hit(&self, code: u32) -> Option<Hit> {
         if code == 0 {
@@ -159,12 +245,15 @@ impl Index {
     fn thumbnail_row(&self, pixels: &[u8]) -> [u32; 3] {
         let q = [0, 5, 10].map(|x| matcher::decode(&descriptor(&pixels[x * 4..], 572)));
         #[cfg(test)]
-        if std::env::var_os("NOTES_FORCE_PORTABLE").is_some() {
-            return q
-                .each_ref()
-                .map(|v| matcher::portable(v, &self.features.rows));
-        }
-        self.features.three(&q)
+        let codes = if std::env::var_os("NOTES_FORCE_PORTABLE").is_some() {
+            q.each_ref()
+                .map(|v| matcher::portable(v, &self.features.rows))
+        } else {
+            self.features.three(&q)
+        };
+        #[cfg(not(test))]
+        let codes = self.features.three(&q);
+        std::array::from_fn(|i| self.with_title(codes[i], &q[i], &pixels[i * 5 * 4..], 572))
     }
 }
 
@@ -248,7 +337,8 @@ impl GraphicsCaptureApiHandler for Live {
     }
     fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Res<()> {
         let now = Instant::now();
-        if self.flags.done.load(Ordering::Relaxed) || recording_limit_reached(self.start.elapsed()) {
+        if self.flags.done.load(Ordering::Relaxed) || recording_limit_reached(self.start.elapsed())
+        {
             control.stop();
             return Ok(());
         }
@@ -1021,6 +1111,47 @@ mod tests {
         }
         times.sort();
         println!("catalog us {times:?}");
+    }
+    #[test]
+    fn new_set_on_two_backgrounds() {
+        let mut idx = Index::load().unwrap();
+        let db = rusqlite::Connection::open_with_flags(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../build/notes-cards.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = db.prepare("select png from cards where id=?1").unwrap();
+        for line in include_str!("../../alpha-set-10011.txt").lines() {
+            let id: u32 = line.parse().unwrap();
+            let png: Vec<u8> = stmt.query_row([id], |r| r.get(0)).unwrap();
+            let original = image::load_from_memory(&png).unwrap().to_rgba8();
+            for bg in [[10u32, 14, 20], [230, 220, 210]] {
+                let mut flat = original.clone();
+                for p in flat.pixels_mut() {
+                    let a = p[3] as u32;
+                    for c in 0..3 {
+                        p[c] = ((p[c] as u32 * a + bg[c] * (255 - a) + 127) / 255) as u8;
+                    }
+                    p[3] = 255;
+                }
+                let mut img = image::imageops::resize(
+                    &flat,
+                    133,
+                    168,
+                    image::imageops::FilterType::CatmullRom,
+                );
+                assert_eq!(idx.lookup(&img, 532).unwrap().map(|h| h.0), Some(id));
+                if [11144120, 11144122].contains(&id) {
+                    for y in 16..28 {
+                        for x in 32..104 {
+                            img.put_pixel(x, y, image::Rgba([48, 48, 48, 255]));
+                        }
+                    }
+                    assert!(idx.lookup(&img, 532).unwrap().is_none());
+                }
+            }
+        }
     }
     #[test]
     fn native_catalog() {

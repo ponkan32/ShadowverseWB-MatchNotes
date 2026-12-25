@@ -68,6 +68,34 @@ class CatalogUpdate(unittest.TestCase):
             self.assertEqual(self.records(), previous)
             self.assertEqual(self.manifest.read_text(), "10131320\n")
 
+    def test_shrink_preserves_white_art_and_filters_edges_in_premultiplied_alpha(self):
+        image = np.full((4, 6, 4), 255, np.uint8)
+        image[:, :, 3] = 0  # hidden white outside the frame
+        image[0, 0] = (10, 30, 90, 255)
+        image[:2, 2:4, 3] = 255  # white artwork inside the frame
+        raw = cv2.imencode('.png', image)[1].tobytes()
+        row = catalog.download((1, 'card', 'a' * 32), lambda _: raw)
+        small = cv2.imdecode(np.frombuffer(row[-1], np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(small.shape, (2, 3, 4))
+        self.assertEqual(small[0].tolist(), [[10, 30, 90, 64], [255] * 4, [0] * 4])
+
+    def test_targeted_rgb_migration_and_idempotence(self):
+        self.cards[10011] = [11101110, 10133330, 90001110]
+        ids = [10131320, 10133330, 11101110, 90001110]
+        self.manifest.write_text(''.join(f'{i}\n' for i in ids), encoding='ascii')
+        catalog.update(self.db, self.manifest, set(), self.request)
+        rebuilt = self.records()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('update cards set png=?', (self.image,))
+        self.requests.clear()
+        catalog.update(self.db, self.manifest, {10011}, self.request)
+        self.assertEqual(len(self.requests), 4)  # one list plus three images, not the old pack
+        self.assertEqual(self.records()[0][-1], self.image)
+        self.assertEqual(self.records()[1:], rebuilt[1:])
+        self.requests.clear()
+        catalog.update(self.db, self.manifest, {10011}, self.request)
+        self.assertEqual(self.requests, ['/web/CardSet/cardList?card_set_id=10011'])
+
     def test_invalid_set_arguments(self):
         for invalid in ("1001", "-1234", "10012&x", "10012/..", "https://example.com"):
             with self.assertRaises(argparse.ArgumentTypeError):

@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "match-notes"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "csv",
  "rusqlite",
