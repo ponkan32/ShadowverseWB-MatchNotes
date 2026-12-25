@@ -10,9 +10,9 @@
 2. 「ダウンロード」フォルダーの **ShadowverseWB-MatchNotes-Setup-x64.exe** をダブルクリックします。
 3. インストール先を選び、「インストール」を押します。最後に「完了」を押します。デスクトップとスタートメニューに「ShadowverseWB対戦ノート」が追加されます。
 
-Windows 11 の64ビット版（x64）向けです。Python・Git・Rustのインストールは不要です。文字認識の案内が出た場合は、Windows の「言語と地域」で日本語の言語オプションを確認してください。WebView2がないPCでは、セットアップ時にインターネット接続を使用します。
+Windows 11 の64ビット版（x64）向けです。文字認識の案内が出た場合は、Windows の「言語と地域」で日本語の言語オプションを確認してください。WebView2がないPCでは、セットアップ時にインターネット接続を使用します。
 
-この版はコード署名がないため、Windowsに「発行元不明」と表示される場合があります。配布元とファイル名は[リリースページ](https://github.com/ponkan32/ShadowverseWB-MatchNotes/releases/latest)で確認できます。
+この版はコード署名がないため、Windowsに「発行元不明」と表示されます。配布元とファイル名は[リリースページ](https://github.com/ponkan32/ShadowverseWB-MatchNotes/releases/latest)で確認できます。
 
 ## 使い方
 
