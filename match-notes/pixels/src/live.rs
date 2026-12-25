@@ -134,14 +134,30 @@ impl Index {
         };
         #[cfg(not(test))]
         let code = self.features.closest(&q);
+        Ok(self.resolve_hit(code))
+    }
+    fn resolve_hit(&self, code: u32) -> Option<Hit> {
         if code == 0 {
-            return Ok(None);
+            return None;
         }
         let (id, name) = &self.cards[(code & 65535) as usize - 1];
-        Ok(Some((*id, name.clone(), code >> 16)))
+        Some((*id, name.clone(), code >> 16))
+    }
+    fn thumbnail_row(&self, pixels: &[u8]) -> [u32; 3] {
+        let q = [0, 5, 10].map(|x| matcher::decode(&descriptor(&pixels[x * 4..], 572)));
+        #[cfg(test)]
+        if std::env::var_os("NOTES_FORCE_PORTABLE").is_some() {
+            return q
+                .each_ref()
+                .map(|v| matcher::portable(v, &self.features.rows));
+        }
+        self.features.three(&q)
     }
 }
 
+mod evo;
+mod outcome;
+mod presentation;
 struct Live {
     flags: Flags,
     start: Instant,
@@ -149,6 +165,8 @@ struct Live {
     count: u64,
     board: bool,
     next_probe: u64,
+    next_result: u64,
+    next_turn: u64,
     next_ocr: u64,
     next_order: u64,
     list_check: Option<u64>,
@@ -250,6 +268,8 @@ impl Live {
             count: 0,
             board: false,
             next_probe: 0,
+            next_result: 0,
+            next_turn: 0,
             next_ocr: 0,
             next_order: 0,
             list_check: None,
@@ -288,14 +308,15 @@ impl Live {
                 .windows(3)
                 .any(|r| (7..=10).contains(&(r[1] - r[0])) && (7..=10).contains(&(r[2] - r[1])));
         }
-        if self.board && dirty(&mut self.last[4], get([770, 54, 143, 178])) {
+        if !self.board || !presentation::thumbnail(&get) {
             self.hit = None;
-            for y in [0, 5, 10] {
-                for x in [0, 5, 10] {
-                    let candidate = self
-                        .flags
-                        .index
-                        .lookup(&self.last[4][(y * 143 + x) * 4..], 572)?;
+            self.last[4].clear();
+        } else if dirty(&mut self.last[4], get([770, 34, 143, 198])) {
+            self.hit = None;
+            for y in [0, 5, 10, 15, 20, 25, 30] {
+                let row = &self.last[4][y * 572..];
+                for code in self.flags.index.thumbnail_row(row) {
+                    let candidate = self.flags.index.resolve_hit(code);
                     if candidate.as_ref().map(|v| v.2) > self.hit.as_ref().map(|v| v.2) {
                         self.hit = candidate;
                     }
@@ -379,7 +400,11 @@ impl Live {
         probe.closed = closed;
         probe.mulligan = selecting && (aux || hand.is_some());
         if self.board && !selecting && ms >= self.next_probe {
-            self.next_probe = ms + 120;
+            self.next_probe = ms + 48;
+            if ms >= self.next_turn {
+                self.next_turn = ms + 120;
+                probe.sample_turn = true;
+            }
             let blue = |p: &[u8]| p[2] > 135 && p[2].saturating_sub(p[0]) > 65;
             let button = get([840, 220, 66, 55]);
             let pixels = || button.chunks_exact(4);
@@ -397,34 +422,22 @@ impl Live {
                     probe.side = Some("相手")
                 }
             }
-            // Large follower frame: green cost, blue attack, red defense and raised gold crest.
-            probe.enlarged = get([80, 90, 42, 42])
-                .chunks_exact(4)
-                .filter(|p| p[1] > 160 && p[1].saturating_sub(p[2]) > 35)
-                .count()
-                > 700
-                && get([112, 426, 24, 31])
-                    .chunks_exact(4)
-                    .filter(|p| blue(p))
-                    .count()
-                    > 120
-                && get([366, 421, 28, 32])
-                    .chunks_exact(4)
-                    .filter(|p| p[0].saturating_sub(p[2]) > 55)
-                    .count()
-                    > 130
-                && get([212, 63, 67, 30])
-                    .chunks_exact(4)
-                    .filter(|p| p[0] > 170 && p[1] > 110 && p[0] > p[2])
-                    .count()
-                    > 340;
+            probe.kind = evo::candidate(src, w, h, pitch);
+            probe.enlarged = probe.kind.is_some();
             if probe.side.is_some() {
                 let title = get([405, 130, 165, 20]);
-                probe.center = title
+                let crystal = title
                     .chunks_exact(4)
                     .filter(|p| p[0] > 160 && p[1] > 105 && p[2] < 155)
                     .count()
                     > 400;
+                probe.gem = presentation::center(&get);
+                if probe.gem {
+                    probe.artwork = presentation::art(src, w, h, pitch, &mut self.flags.index)?;
+                    probe.center = true;
+                } else {
+                    probe.center = crystal;
+                }
             } else {
                 let log_open = get([54, 82, 98, 21])
                     .chunks_exact(4)
@@ -443,7 +456,18 @@ impl Live {
                 }
             }
         }
-        let img = if probe.mulligan || aux || list || probe.enlarged || probe.center || probe.log {
+        if self.board && ms >= self.next_result {
+            self.next_result = ms + 220;
+            probe.outcome = outcome::detect(src, w, h, pitch);
+        }
+        let img = if probe.outcome.is_some()
+            || probe.mulligan
+            || aux
+            || list
+            || probe.enlarged
+            || probe.center
+            || probe.log
+        {
             let mut data = Vec::with_capacity(w * h * 4);
             for line in src.chunks_exact(pitch).take(h) {
                 data.extend_from_slice(&line[..w * 4]);
@@ -527,7 +551,14 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
     let settings = Settings::new(
         window,
         CursorCaptureSettings::WithoutCursor,
-        DrawBorderSettings::Default,
+        // Only request a borderless session; Windows retains the final say.
+        if windows_capture::graphics_capture_api::GraphicsCaptureApi::is_border_settings_supported()
+            .unwrap_or(false)
+        {
+            DrawBorderSettings::WithoutBorder
+        } else {
+            DrawBorderSettings::Default
+        },
         SecondaryWindowSettings::Exclude,
         MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1)),
         DirtyRegionSettings::Default,
@@ -578,7 +609,12 @@ struct Probe {
     closed: bool,
     mulligan: bool,
     side: Option<&'static str>,
+    sample_turn: bool,
     center: bool,
+    gem: bool,
+    artwork: Option<Hit>,
+    kind: Option<&'static str>,
+    outcome: Option<&'static str>,
     enlarged: bool,
     log: bool,
 }
@@ -647,8 +683,11 @@ fn process_to(
     let mut provisional = std::collections::HashMap::<_, Vec<(usize, u64)>>::new();
     let mut seen = std::collections::HashMap::new();
     let mut turns = Turns::default();
+    let mut transition = None;
     let mut central = None;
     let mut evolution = None;
+    let mut evo_pair = presentation::Pair::default();
+    let mut center_pair = presentation::Pair::default();
     let mut verdict = Verdict::default();
     let mut previous_draws = Vec::new();
     let mut last_log = 0;
@@ -680,12 +719,31 @@ fn process_to(
             h.set_order(first)?;
         }
         let mut events = vec![];
-        if let Some(side) = probe.side
-            && turns.observe(side, probe.enlarged || probe.center)
+        if probe.sample_turn && probe.side.is_none() {
+            transition = None;
+        }
+        if probe.sample_turn
+            && let Some(side) = probe.side
         {
-            let mut marker = event(ms, side, "ターン開始", 0, "", "");
-            marker["turn"] = json!(turns.number(side));
-            events.push(marker);
+            // Evolution flashes briefly tint the button blue. Require a sustained
+            // switch after the initial turn instead of counting a flash twice.
+            let change = turns.active.is_some_and(|s| s != side);
+            if !change {
+                transition = None;
+            }
+            let since = if change {
+                *transition.get_or_insert(ms)
+            } else {
+                ms
+            };
+            if (!change || probe.enlarged || ms - since >= 300)
+                && turns.observe(side, probe.center || probe.enlarged || change)
+            {
+                let mut marker = event(ms, side, "ターン開始", 0, "", "");
+                marker["turn"] = json!(turns.number(side));
+                events.push(marker);
+                transition = None;
+            }
         }
         if hand.is_some() || play.is_some() {
             seeking_classes = false;
@@ -694,6 +752,21 @@ fn process_to(
             events.extend(hand.events(ms));
         }
         if let Some(img) = &img {
+            if let Some(label) = probe.outcome
+                && !verdict.done
+            {
+                let result = if label == "候補" {
+                    outcome::read(img, &reader.engine)?
+                } else {
+                    Some(label)
+                };
+                if let Some(label) = result
+                    && let Some(result) = verdict.read(&[label.to_owned()], ms)
+                    && let Some(h) = hist.as_mut()
+                {
+                    h.set_result(result)?;
+                }
+            }
             if probe.mulligan
                 && let Some(h) = hist.as_mut()
                 && let Some(first) = reader.mulligan_order(img)?
@@ -703,17 +776,21 @@ fn process_to(
                 }
                 previous_order = Some(first);
             }
-            if probe.enlarged
+            if let Some(kind) = probe.kind
                 && let Some(side) = probe.side.or(turns.active)
                 && !evolution.is_some_and(|(s, _, t)| s == side && ms - t < 700)
-                && let Some((id, name)) = reader.enlarged(img)?
             {
-                if !evolution.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 2500) {
-                    let mut e = event(ms, side, "進化", id, &name, "進化演出");
-                    e["turn"] = json!(turns.number(side));
-                    events.push(e);
+                let (id, name) = reader
+                    .enlarged(img)?
+                    .unwrap_or_else(|| (0, "不明なカード".to_owned()));
+                if let Some(start) = evo_pair.confirmed(side, id, kind, ms) {
+                    if !evolution.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 2500) {
+                        let mut e = event(start, side, kind, id, &name, "進化演出");
+                        e["turn"] = json!(turns.number(side));
+                        events.push(e);
+                    }
+                    evolution = Some((side, id, ms));
                 }
-                evolution = Some((side, id, ms));
             }
             if probe.log {
                 let draws = reader.public_draws(img)?;
@@ -738,10 +815,14 @@ fn process_to(
             }
             if probe.center
                 && let Some(side) = probe.side
-                && let Some((id, name)) = reader.center_crystal(img)?
+                && let Some((id, name, action)) = reader.central(img, probe.artwork)?
+                && (probe.gem || action == "結晶")
+                && let Some(start) = center_pair.confirmed(side, id, action, ms)
             {
-                if !central.is_some_and(|(s, c, t)| s == side && c == id && ms - t < 1600) {
-                    let old = counts.entry((side, id, "結晶")).or_insert(0);
+                if !central.is_some_and(|(s, c, t)| {
+                    s == side && (c == id || id == 0 || c == 0) && ms - t < 850
+                }) {
+                    let old = counts.entry((side, id, action)).or_insert(0);
                     *old += 1;
                     if let Some((i, _)) = provisional
                         .get_mut(&(side, id))
@@ -749,9 +830,9 @@ fn process_to(
                         .and_then(Vec::pop)
                         && let Some(h) = hist.as_mut()
                     {
-                        h.confirm(i, "結晶")?;
+                        h.confirm(i, action)?;
                     } else {
-                        let mut e = event(ms, side, "結晶", id, &name, "中央表示");
+                        let mut e = event(start, side, action, id, &name, "中央表示");
                         e["turn"] = json!(turns.number(side));
                         events.push(e);
                     }
@@ -1173,7 +1254,12 @@ impl Verdict {
             self.done = true;
             return Some(result);
         }
-        self.pending = Some((result, ms));
+        if !self
+            .pending
+            .is_some_and(|(r, t)| r == result && ms.saturating_sub(t) < 400)
+        {
+            self.pending = Some((result, ms));
+        }
         None
     }
 }

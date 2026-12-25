@@ -95,3 +95,64 @@ impl Catalog {
         rank(&self.rows, |_| *iter.next().unwrap())
     }
 }
+impl Catalog {
+    pub fn three(&self, q: &[Row; 3]) -> [u32; 3] {
+        #[cfg(target_arch = "x86_64")]
+        if !self.blocks.is_empty() {
+            // SAFETY: blocks are packed only on AVX2 hosts.
+            return unsafe { self.three_avx2(q) };
+        }
+        q.each_ref().map(|v| portable(v, &self.rows))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn three_avx2(&self, q: &[Row; 3]) -> [u32; 3] {
+        use std::arch::x86_64::*;
+        let mut scores = [[0f32; 4096]; 3];
+        for (i, b) in self.blocks.chunks_exact(LEN).enumerate() {
+            let mut a = [[_mm256_setzero_ps(); 4]; 3];
+            for (j, v) in b.as_chunks::<4>().0.iter().enumerate() {
+                for k in 0..4 {
+                    // SAFETY: each packed column contains eight f32 values.
+                    let column = unsafe { _mm256_loadu_ps(v[k].as_ptr()) };
+                    for r in 0..3 {
+                        let prod = _mm256_mul_ps(column, _mm256_set1_ps(q[r][4 * j + k]));
+                        a[r][k] = _mm256_add_ps(a[r][k], prod);
+                    }
+                }
+            }
+            for (row, [x, y, z, w]) in scores.iter_mut().zip(a) {
+                let sum = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(x, y), z), w);
+                // SAFETY: obtain an entire eight-value chunk before storing.
+                let output = &mut row.as_chunks_mut::<8>().0[i];
+                unsafe { _mm256_storeu_ps(output.as_mut_ptr(), sum) };
+            }
+        }
+        std::array::from_fn(|r| {
+            let mut it = scores[r].iter();
+            rank(&self.rows, |_| *it.next().unwrap())
+        })
+    }
+}
+
+#[test]
+fn simultaneous_offsets_match_single_queries_including_tail() {
+    let rows: Vec<_> = (0..19)
+        .map(|i| {
+            let mut row = [0.0; LEN];
+            row[i] = 1.;
+            row
+        })
+        .collect();
+    let cat = Catalog::new(rows);
+    for i in 0..cat.rows.len() {
+        let a = cat.rows[i];
+        let b = cat.rows[(i + 1) % cat.rows.len()];
+        let tie = std::array::from_fn(|j| 0.8 * (a[j] + b[j]));
+        let q = [a, b, tie];
+        let result = cat.three(&q);
+        assert_eq!(result, q.each_ref().map(|v| cat.closest(v)));
+        assert_eq!(result[2], 0);
+        assert_eq!(result[0] & 65535, (i + 1) as u32);
+    }
+}

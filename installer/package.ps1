@@ -1,7 +1,13 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
-& .\setup.ps1
-if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+# Keep developer profile paths out of Rust panic locations in shipped executables.
+$oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$flags = if ($oldFlags) { @($oldFlags.Split([char]31)) } elseif ($env:RUSTFLAGS) { @($env:RUSTFLAGS -split '\s+' | Where-Object { $_ }) } else { @() }
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($flags) + @("--remap-path-prefix=$env:USERPROFILE=/builder", "--remap-path-prefix=$PWD=/src")) -join [char]31
+    & .\setup.ps1
+    if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+} finally { $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags }
 $tool=Join-Path $PWD 'build\inno-6.7.3.exe'
 if (!(Test-Path -LiteralPath build/inno/iscc.exe)) {
     Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $tool

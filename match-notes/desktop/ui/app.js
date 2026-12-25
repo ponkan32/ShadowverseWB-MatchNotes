@@ -54,11 +54,6 @@ window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=true}};
 const fields=["turn","side","action","origin"];
 const isToken=id=>id>=90000000&&id<100000000;
 const unresolved=e=>!e.card&&e.name?.trim()==="不明なカード";
-function observedKey(e){
- if(e.side!=="相手"||e.origin?.trim()==="生成"||isToken(e.card))return null;
- if(e.card)return e.card;
- return unresolved(e)?null:e.name?.trim()||null
-}
 function showWarnings(warnings){
  $("warnings").hidden=!warnings.length;
  text("warningCount",warnings.length+" 件の記録に関するお知らせ");
@@ -114,21 +109,24 @@ $("stats").onclick=act(async()=>{
  for(const [k,v] of [["myfilter","mine"],["oppfilter","opponent"],["order","first"]])choices(k,["すべて",...new Set(notes.map(g=>deck(g.note[v])))]);
  stats()
 });
+let statsSide="相手";
+for(const [id,side] of [["ownStats","自分"],["oppStats","相手"]])$(id).onclick=()=>{statsSide=side;stats()};
 function stats(){
  const games=notes.filter(({note:n})=>[["myfilter","mine"],["oppfilter","opponent"],["order","first"]].every(([k,v])=>$(k).value==="すべて"||$(k).value===deck(n[v])));
  const count=s=>games.filter(g=>g.note.result===s).length,w=count("勝利"),l=count("敗北");
  text("summary",games.length+" 戦　 "+w+" 勝　 "+l+" 敗　 勝率 "+(w+l?(100*w/(w+l)).toFixed(1)+"%":"—"));
- const data=new Map();
- for(const g of games)for(const e of g.note.events){
- const key=observedKey(e);if(key===null)continue;
- if(!data.has(key))data.set(key,{name:e.name,seen:new Set(),deck:new Set(),first:Infinity,rows:[]});
- const c=data.get(key);c.seen.add(g);c.rows.push([g,e]);if(e.origin?.trim()==="デッキ")c.deck.add(g);
- if(e.turn&&["プレイ","結晶","攻撃","進化","超進化"].includes(e.action))c.first=Math.min(c.first,e.turn)
+ const own=statsSide==="自分";
+ for(const [id,on] of [["ownStats",own],["oppStats",!own]]){$(id).setAttribute("aria-pressed",String(on));$(id).classList.toggle("primary",on)}
+ const headers=own?["カード名","引いた回数","使用した回数","使用した際の勝率"]:["カード名","使われた数","使われて負けた試合","使用された際の勝率"];
+ $("statsHead").replaceChildren(...headers.map(s=>node("th",s)));
+ text("statsHelp",own?"引いた回数は記録で確認できた分のみです。キープは1枚として数え、生成カードは含めません。使用はプレイ・結晶が対象です。":"プレイ・結晶は1回ごとに数えます。勝率はそのカードを使われたときの自分の勝率です。同じ試合で何回使われても勝敗は1回だけ数えます。");
+ $("freq").replaceChildren();for(const c of deckStats(games,statsSide)){
+  const decided=c.wins+c.losses;
+  const rate=decided?(100*c.wins/decided).toFixed(1)+"%（"+c.wins+"勝"+c.losses+"敗）":"—";
+  const tr=node("tr","");for(const s of (own?[c.name,c.draws,c.uses,rate]:[c.name,c.uses,c.losses,rate]))tr.append(node("td",s));
+  tr.onclick=()=>{text("ename",c.name);$("sources").replaceChildren();for(const [g,e] of c.rows){const b=node("button",date(g.id)+"　"+elapsed(e.ms)+"　"+e.action+"　"+(origins[e.origin]||"-"));b.onclick=()=>{$("evidence").close();select(g)};$("sources").append(b)}$("evidence").showModal()};$("freq").append(tr)
  }
- $("freq").replaceChildren();for(const c of [...data.values()].sort((a,b)=>b.seen.size-a.seen.size)){
- const tr=node("tr","");for(const s of [c.name,(100*c.seen.size/games.length).toFixed(1)+"%",c.seen.size+"/"+games.length,c.deck.size,isFinite(c.first)?"T"+c.first:"—"])tr.append(node("td",s));
- tr.onclick=()=>{text("ename",c.name);$("sources").replaceChildren();for(const [g,e] of c.rows){const b=node("button",date(g.id)+"　"+elapsed(e.ms)+"　"+e.action+"　"+(origins[e.origin]||"-"));b.onclick=()=>{$("evidence").close();select(g)};$("sources").append(b)}$("evidence").showModal()};$("freq").append(tr)
- }
+ if(!$("freq").children.length){const row=node("tr",""),cell=node("td","この条件に該当するカードの記録はありません。");cell.colSpan=headers.length;row.append(cell);$("freq").append(row)}
  message("勝率は勝敗が確定した試合だけで計算します。")
 }
 for(const id of ["myfilter","oppfilter","order"])$(id).onchange=stats;

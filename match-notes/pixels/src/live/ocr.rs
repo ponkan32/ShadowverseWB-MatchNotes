@@ -14,6 +14,32 @@ fn norm(s: &str) -> String {
         .collect::<String>()
         .to_uppercase()
 }
+// Alternate art shares the deck slot of the original card. Restrict OCR
+// substitutions to the full title so they cannot affect other cards.
+fn is_alternate_eyes_eden(label: &str) -> bool {
+    let Some(suffix) = label.strip_prefix("弾哭の執行者") else {
+        return false;
+    };
+    let suffix = suffix.trim_start_matches('、');
+    matches!(
+        suffix,
+        "キルザエル" | "キルザェル" | "キルザ工ル" | "ギルザェル"
+    )
+}
+
+#[test]
+fn alternate_illustration_requires_the_full_title() {
+    for title in [
+        "弾哭の執行者・キルザエル",
+        "弾哭の執行者、キルザェル",
+        "弾哭の執行者キルザ工ル",
+    ] {
+        assert!(is_alternate_eyes_eden(&norm(title)));
+    }
+    assert!(!is_alternate_eyes_eden("キルザエル"));
+    assert!(!is_alternate_eyes_eden("弾哭の執行者"));
+}
+
 fn folded(s: &str) -> String {
     s.replace('パ', "バ")
         .replace('ピ', "ビ")
@@ -73,13 +99,13 @@ fn unresolved(label: &str) -> Option<(u32, String, &'static str)> {
 }
 
 pub struct Reader {
-    engine: OcrEngine,
+    pub(super) engine: OcrEngine,
     names: HashMap<String, Option<(u32, String)>>,
     rows: HashMap<(bool, usize), RowCache>,
     unknown: HashMap<(bool, &'static str), HashMap<String, u32>>,
     aux: [Vec<u8>; 2],
 }
-fn read(engine: &OcrEngine, p: &[u8], w: usize) -> Res<Vec<String>> {
+pub(super) fn read(engine: &OcrEngine, p: &[u8], w: usize) -> Res<Vec<String>> {
     let bytes = CryptographicBuffer::CreateFromByteArray(p)?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &bytes,
@@ -101,7 +127,7 @@ pub struct Image {
     pub h: usize,
 }
 impl Image {
-    fn area(&self, x: usize, y: usize, w: usize, h: usize, scale: usize) -> Vec<u8> {
+    pub(super) fn area(&self, x: usize, y: usize, w: usize, h: usize, scale: usize) -> Vec<u8> {
         if self.w == 0 || self.h == 0 {
             return vec![0; w * h * scale * scale * 4];
         }
@@ -175,6 +201,9 @@ impl Reader {
         })
     }
     fn lookup(&self, name: &str) -> Option<(u32, String)> {
+        if is_alternate_eyes_eden(name) {
+            return self.names.get(&norm("弾哭の変貌・アイズエデン"))?.clone();
+        }
         if let Some(value) = self.names.get(name) {
             return value.clone();
         }
@@ -196,6 +225,8 @@ impl Reader {
         let normalized = name
             .replace("ノし", "ル")
             .replace("丿し", "ル")
+            .replace("知屯", "知恵")
+            .replace('煇', "輝")
             .replace('八', "ハ");
         let (id, name) = self
             .lookup(name)
@@ -226,8 +257,37 @@ impl Reader {
             })?;
         Some((id, name, action))
     }
+    // A fragment must identify only one catalog title. Avoid matching a
+    // shared prefix on similarly named variants.
+    fn fragment(&self, line: &str) -> Option<(u32, String)> {
+        let key = |s: &str| {
+            s.replace('八', "ハ")
+                .replace('一', "ー")
+                .replace('ィ', "イ")
+        };
+        let chars = key(line).chars().collect::<Vec<_>>();
+        if chars.len() < 9 {
+            return None;
+        }
+        let parts = chars
+            .windows(7)
+            .map(|w| w.iter().collect::<String>())
+            .collect::<Vec<_>>();
+        let mut hits = self.names.iter().filter(|(n, _)| {
+            let name = key(n);
+            parts.iter().any(|p| name.contains(p))
+        });
+        let hit = hits.next()?.1.clone();
+        if hits.next().is_none() { hit } else { None }
+    }
     // The tilted evolution title is about four degrees from horizontal.
     pub fn enlarged(&self, img: &Image) -> Res<Option<(u32, String)>> {
+        // Settled title in borderless mode, including gold lettering.
+        let title = img.area(134, 98, 222, 31, 3);
+        let line = read(&self.engine, &title, 666)?.concat();
+        if let Some((id, name, _)) = self.parse_play(&line) {
+            return Ok(Some((id, name)));
+        }
         for (scale, binary, tilted) in [
             (3, false, false),
             (3, false, true),
@@ -268,6 +328,9 @@ impl Reader {
                     .replace('一', "ー")
                     .replace("フナ", "ファ")
             };
+            if let Some(hit) = self.fragment(&line) {
+                return Ok(Some(hit));
+            }
             let query = key(&line);
             let n = query.chars().count();
             if n < 5 {
@@ -309,21 +372,45 @@ impl Reader {
         }
         Ok(None)
     }
-    pub fn center_crystal(&self, img: &Image) -> Res<Option<(u32, String)>> {
-        let text = read(&self.engine, &img.area(404, 126, 177, 25, 3), 531)?.concat();
-        let Some((prefix, name)) = text.split_once(':') else {
-            return Ok(None);
-        };
-        if !matches!(
-            prefix,
-            "結晶" | "結品" | "結日" | "日日" | "糸吉品" | "ト藉品"
-        ) {
-            return Ok(None);
+    pub fn central(
+        &self,
+        img: &Image,
+        artwork: Option<super::Hit>,
+    ) -> Res<Option<(u32, String, &'static str)>> {
+        // Crystallize and normal play share art. Read the title before accepting a match.
+        let mut unknown = false;
+        for (x, y, w) in [(404, 126, 177), (400, 106, 182)] {
+            let text = read(
+                &self.engine,
+                &img.area(x, y, w, if y == 126 { 25 } else { 27 }, 3),
+                w * 3,
+            )?
+            .concat();
+            if let Some((prefix, name)) = text.split_once(':') {
+                if matches!(
+                    prefix,
+                    "結晶" | "結品" | "結日" | "日日" | "糸吉品" | "ト藉品"
+                ) {
+                    return Ok(self
+                        .parse_play(&format!("結晶:{name}"))
+                        .or_else(|| artwork.map(|(id, n, _)| (id, n, "結晶")))
+                        .or_else(|| unresolved(name).map(|_| (0, UNKNOWN.to_owned(), "結晶"))));
+                }
+            } else if let Some(hit) = self.parse_play(&text) {
+                return Ok(Some(hit));
+            } else if y == 106 && unresolved(&text).is_some() {
+                unknown = true;
+            }
         }
-        Ok(self
-            .parse_play(&format!("結晶:{name}"))
-            .map(|(id, name, _)| (id, name))
-            .or_else(|| unresolved(name).map(|_| (0, UNKNOWN.to_owned()))))
+        if unknown && artwork.is_none() {
+            let line = read(&self.engine, &img.area(399, 102, 184, 32, 2), 368)?.concat();
+            if let Some(hit) = self.parse_play(&line) {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(artwork
+            .map(|(id, name, _)| (id, name, "プレイ"))
+            .or_else(|| unknown.then(|| (0, UNKNOWN.to_owned(), "プレイ"))))
     }
     pub fn mulligan_order(&self, img: &Image) -> Res<Option<&'static str>> {
         for scale in [3, 2] {
@@ -561,6 +648,8 @@ fn class_key(s: &str) -> String {
     // OCR can split ル into two strokes or omit dakuten on bright backgrounds.
     s.replace('工', "エ")
         .replace("丿し", "ル")
+        .replace("知屯", "知恵")
+        .replace('煇', "輝")
         .nfd()
         .filter(|c| !matches!(*c, '゙' | '゚' | '、'))
         .collect()

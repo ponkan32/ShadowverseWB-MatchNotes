@@ -30,3 +30,12 @@ header .stop{background:#a83943}
 #warnings{color:#704615;background:#fff6df;border:1px solid #e9d2a2;border-radius:8px;padding:10px 14px;font-size:13px;max-height:110px;overflow:auto;flex:none}
 #warnings summary{cursor:pointer;font-weight:600}
 #warningList{margin:6px 0 0;padding-left:18px;line-height:1.65;overflow-wrap:anywhere}
+
+html.lc-hide-elapsed .action-log tr > :nth-child(1),
+html.lc-hide-turn .action-log tr > :nth-child(2),
+html.lc-hide-side .action-log tr > :nth-child(3),
+html.lc-hide-action .action-log tr > :nth-child(4),
+html.lc-hide-card .action-log tr > :nth-child(5){display:none}
+#lcOptions label{display:flex;align-items:center;gap:10px;padding:6px;cursor:pointer}
+#lcOptions input{width:18px;height:18px;accent-color:#007e78}
+#logColumns form{text-align:right;margin-top:12px}

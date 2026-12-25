@@ -70,6 +70,10 @@ fn menu_gates_plays_and_clear_rearms_same_card() {
         };
         replace(&mut frame, &card(3), 775, 59);
         paint(&mut frame, 836, 239, 72, 29, [255, 0, 0]);
+        // A thumbnail needs a cost gem, a digit and the title frame.
+        paint(&mut frame, 774, 44, 23, 22, [85, 225, 45]);
+        paint(&mut frame, 784, 48, 4, 14, [255; 3]);
+        paint(&mut frame, 806, 52, 80, 4, [232, 182, 85]);
         for y in [34, 43] {
             paint(&mut frame, 35, y, 25, 1, [245, 230, 190]);
         }
@@ -212,5 +216,36 @@ fn packed_matcher_preserves_ids_scores_and_abstentions() {
         }
         let q = cat.rows[0];
         assert_eq!(matcher::Catalog::new(vec![q, q]).closest(&q), 0);
+    }
+}
+
+#[test]
+fn button_flash_blocks_even_a_matching_thumbnail() {
+    let mut state = start();
+    let mut frame = RgbaImage::new(960, 530);
+    for y in [34, 43, 52] {
+        paint(&mut frame, 35, y, 25, 1, [245, 230, 190]);
+    }
+    replace(&mut frame, &card(3), 775, 59);
+    paint(&mut frame, 774, 44, 23, 22, [85, 225, 45]);
+    paint(&mut frame, 784, 48, 4, 14, [255; 3]);
+    paint(&mut frame, 806, 52, 80, 4, [232, 182, 85]);
+    paint(&mut frame, 834, 220, 76, 64, [155, 246, 255]);
+    for t in [0, 17, 34] {
+        assert!(feed(&mut state, &frame, t).play.is_none());
+    }
+    paint(&mut frame, 834, 220, 76, 64, [0, 0, 255]);
+    assert!(feed(&mut state, &frame, 51).play.is_none());
+    assert_eq!(feed(&mut state, &frame, 68).play.unwrap().1.0, 4);
+}
+
+#[test]
+fn frequent_verdict_checks_preserve_first_timestamp() {
+    for (label, result) in [("WIN", "勝利"), ("LOSE", "敗北")] {
+        let mut v = Verdict::default();
+        assert_eq!(v.read(&[label.into()], 0), None);
+        assert_eq!(v.read(&[label.into()], 220), None);
+        assert_eq!(v.read(&[label.into()], 440), Some(result));
+        assert_eq!(v.read(&[label.into()], 660), None);
     }
 }

@@ -5,11 +5,11 @@
 <article><details id="warnings" hidden><summary id="warningCount"></summary><ul id="warningList" role="alert"></ul></details>
 <div class="bar"><h1 id="title">対戦履歴</h1><button id="save" class="primary">対戦を保存</button></div>
 <section id="detail"><div class="meta"><label>自分のデッキ<input id="mine" placeholder="例：海賊ロイヤル"></label><label>相手のデッキ<input id="opponent" placeholder="デッキ名を入力"></label><label>先後<select id="first"></select></label><label>結果<select id="result"></select></label></div>
-<div class="bar"><h2>行動ログ <small id="amount"></small></h2><button id="add">＋ 行動を追加</button></div>
-<div class="scroll"><table><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード名</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<div class="bar"><h2>行動ログ <small id="amount"></small></h2><span></span><button type="button" data-log-columns>表示する列</button><button id="add">＋ 行動を追加</button></div>
+<div class="scroll"><table class="action-log"><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード名</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section hidden id="research"><div class="meta"><label>自分のデッキ<select id="myfilter"></select></label><label>相手のデッキ<select id="oppfilter"></select></label><label>先後<select id="order"></select></label></div>
-<div id="summary"></div><h2>相手の公開カード</h2><p>トークンと未特定のカードを除く観測率です。ドロー確認は、入手先がドローと分かった試合数です。</p>
-<div class="scroll"><table><thead><tr><th>カード</th><th>観測率</th><th>観測試合</th><th>ドロー確認</th><th>初使用</th></tr></thead><tbody id="freq"></tbody></table></div></section>
+<div id="summary"></div><div role="group" aria-label="分析する側"><button id="ownStats" aria-pressed="false">自分のデッキ</button> <button id="oppStats" class="primary" aria-pressed="true">相手のデッキ</button></div>
+<p id="statsHelp"></p><div class="scroll"><table><thead><tr id="statsHead"></tr></thead><tbody id="freq"></tbody></table></div></section>
 <section id="empty" hidden><h2>まだ記録がありません</h2>ゲームを開き、右上の「ログ開始」を押してください。</section>
 <footer id="status" role="status">読み込み中…</footer></article></main>
 <dialog id="edit"><h2>行動を編集</h2><p id="cardHelp" hidden>カード名を入力し、候補から選んでください。特定できるまではデッキ分析に含まれません。</p><div class="form">
@@ -24,22 +24,24 @@
 <p id="modeHelp"></p><div class="line"></div>
 <label class="setting"><b>右上に勝敗と勝率を表示</b><input id="showScore" type="checkbox" role="switch"></label>
 <p>起動後の対戦が対象です。履歴で結果を保存すると更新します。引分と未入力は勝率に含みません。</p><div class="line"></div>
-<h3>ゲーム画面の装飾枠</h3>
+<h3>録画画面の装飾枠</h3>
 <div id="swatches">
 <button data-color="pearl"><i></i>オーロラ</button>
 <button data-color="sky"><i></i>淡い水色</button>
 <button data-color="none"><i></i>装飾なし</button>
 </div>
-<p>Windowsのキャプチャ表示はそのまま残ります。</p><div class="line"></div>
+<p>Windowsが許可している場合は、選んだ装飾枠だけを表示します。許可されていない場合は、Windowsのキャプチャ枠も表示されます。</p><div class="line"></div>
 <h3>カード一覧の更新</h3>
 <p>記録を停止し、アプリを閉じて最新版のインストーラーを実行してください。再起動後、新しいカードも編集画面の候補に表示されます。</p>
 <div class="bar"><small>記録方法と枠は次の対戦から適用</small><button id="prefSave" class="primary">設定を保存</button></div>
 </dialog>
 <section hidden id="live">
-<div class="bar"><h1><em></em>記録中　<time id="timer">0秒</time>　<span id="currentTurn">ターン -</span></h1><label class="follow"><input id="follow" type="checkbox" checked>最新の行に追従</label></div>
+<div class="bar"><h1><em></em>記録中　<time id="timer">0秒</time>　<span id="currentTurn">ターン -</span></h1><button type="button" data-log-columns>表示する列</button><label class="follow"><input id="follow" type="checkbox" checked>最新の行に追従</label></div>
 <div class="metrics"><div>自分のプレイ<strong id="meTotal">0</strong></div><div>相手のプレイ<strong id="oppTotal">0</strong></div><div>ログ件数<strong id="evTotal">0</strong></div></div>
-<div class="scroll" id="feed"><table><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード名</th></tr></thead><tbody id="lines" aria-live="polite"></tbody></table></div>
+<div class="scroll" id="feed"><table class="action-log"><thead><tr><th>経過</th><th>ターン</th><th>使用者</th><th>行動</th><th>カード名</th></tr></thead><tbody id="lines" aria-live="polite"></tbody></table></div>
 <footer id="liveStatus">文字情報のみ保存します。画面を閉じても記録は続きます。</footer>
 </section>
 <dialog id="confirm"><h2>対戦ログを開始しますか？</h2><p>ゲームの表示内容を解析し、文字情報だけを保存します。</p><p><b id="confirmHelp"></b></p><div class="bar"><button id="no">戻る</button><button class="primary" id="yes">記録を開始</button></div></dialog>
-<script src="app.js"></script></html>
+<dialog id="logColumns" aria-labelledby="lcTitle"><h2 id="lcTitle">表示する列</h2><p>記録中と対戦履歴に共通の設定です。記録内容は変わりません。</p>
+<div id="lcOptions"></div><form method="dialog"><button class="primary">閉じる</button></form></dialog>
+<script src="log-columns.js"></script><script src="deck-stats.js"></script><script src="app.js"></script></html>
