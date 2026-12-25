@@ -1,6 +1,6 @@
 ﻿#define Name "ShadowverseWB対戦ノート"
 #define Repo "https://github.com/ponkan32/ShadowverseWB-MatchNotes"
-#define Version "1.0.0"
+#define Version "1.0.1"
 #define UI "notes-desktop\release\match-notes.exe"
 #define Worker "notes-rust\release\swb-pixels.exe"
 

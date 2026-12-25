@@ -16,6 +16,19 @@ type ErrBox = Box<dyn std::error::Error + Send + Sync>;
 type Res<T> = std::result::Result<T, ErrBox>;
 type Hit = (u32, String, u32);
 
+fn recording_limit_reached(elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(6 * 60 * 60)
+}
+
+#[test]
+fn recording_timeout_is_six_hours() {
+    assert!(!recording_limit_reached(Duration::from_secs(3600)));
+    assert!(!recording_limit_reached(Duration::from_millis(21_599_999)));
+    assert!(recording_limit_reached(Duration::from_secs(21_600)));
+    assert!(recording_limit_reached(Duration::from_secs(21_601)));
+}
+
+
 struct Index {
     features: matcher::Catalog,
     cards: Vec<(u32, String)>,
@@ -235,7 +248,7 @@ impl GraphicsCaptureApiHandler for Live {
     }
     fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Res<()> {
         let now = Instant::now();
-        if self.flags.done.load(Ordering::Relaxed) || self.start.elapsed().as_secs() >= 3600 {
+        if self.flags.done.load(Ordering::Relaxed) || recording_limit_reached(self.start.elapsed()) {
             control.stop();
             return Ok(());
         }
@@ -582,7 +595,7 @@ pub fn run(hwnd: u32, pid: u32, record: bool) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
         if check(hwnd, pid).is_err()
-            || start.elapsed().as_secs() >= 3600
+            || recording_limit_reached(start.elapsed())
             || (desktop() && folder.join("stop").exists())
         {
             break;
