@@ -376,7 +376,7 @@ impl Reader {
         &self,
         img: &Image,
         artwork: Option<super::Hit>,
-    ) -> Res<Option<(u32, String, &'static str)>> {
+    ) -> Res<Option<((u32, String, &'static str), bool)>> {
         // Crystallize and normal play share art. Read the title before accepting a match.
         let mut unknown = false;
         for (x, y, w) in [(404, 126, 177), (400, 106, 182)] {
@@ -394,10 +394,21 @@ impl Reader {
                     return Ok(self
                         .parse_play(&format!("結晶:{name}"))
                         .or_else(|| artwork.map(|(id, n, _)| (id, n, "結晶")))
-                        .or_else(|| unresolved(name).map(|_| (0, UNKNOWN.to_owned(), "結晶"))));
+                        .or_else(|| unresolved(name).map(|_| (0, UNKNOWN.to_owned(), "結晶")))
+                        .map(|hit| (hit, false)));
                 }
+            } else if y == 106
+                && let Some((id, name, score)) = artwork.as_ref()
+                && *score >= 950
+                && !text.is_empty()
+                && (text == norm(name)
+                    || (text == norm(name).replace('ィ', "イ") && !self.names.contains_key(&text)))
+            {
+                // Independent title and art on a settled normal-play frame. Windows OCR
+                // can render a small katakana i at full size; never override a catalog title.
+                return Ok(Some(((*id, name.clone(), "プレイ"), true)));
             } else if let Some(hit) = self.parse_play(&text) {
-                return Ok(Some(hit));
+                return Ok(Some((hit, false)));
             } else if y == 106 && unresolved(&text).is_some() {
                 unknown = true;
             }
@@ -405,12 +416,13 @@ impl Reader {
         if unknown && artwork.is_none() {
             let line = read(&self.engine, &img.area(399, 102, 184, 32, 2), 368)?.concat();
             if let Some(hit) = self.parse_play(&line) {
-                return Ok(Some(hit));
+                return Ok(Some((hit, false)));
             }
         }
         Ok(artwork
             .map(|(id, name, _)| (id, name, "プレイ"))
-            .or_else(|| unknown.then(|| (0, UNKNOWN.to_owned(), "プレイ"))))
+            .or_else(|| unknown.then(|| (0, UNKNOWN.to_owned(), "プレイ")))
+            .map(|hit| (hit, false)))
     }
     pub fn mulligan_order(&self, img: &Image) -> Res<Option<&'static str>> {
         for scale in [3, 2] {

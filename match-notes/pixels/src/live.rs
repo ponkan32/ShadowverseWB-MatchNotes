@@ -918,9 +918,13 @@ fn process_to(
             }
             if probe.center
                 && let Some(side) = probe.side
-                && let Some((id, name, action)) = reader.central(img, probe.artwork)?
+                && let Some(((id, name, action), corroborated)) =
+                    reader.central(img, probe.artwork)?
                 && (probe.gem || action == "結晶")
-                && let Some(start) = center_pair.confirmed(side, id, action, ms)
+                && let Some(start) = center_pair.confirmed(side, id, action, ms).or_else(|| {
+                    (corroborated && probe.gem && side == "自分" && turns.active == Some(side))
+                        .then_some(ms)
+                })
             {
                 if !central.is_some_and(|(s, c, t)| {
                     s == side && (c == id || id == 0 || c == 0) && ms - t < 850

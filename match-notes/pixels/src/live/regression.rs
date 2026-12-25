@@ -1,4 +1,5 @@
-//! Deterministic, offline screen fixtures. No OCR, filesystem or capture device.
+//! Deterministic screen fixtures and an opt-in local replay.
+mod clip;
 use super::*;
 use image::{Rgba, RgbaImage, imageops::replace};
 
